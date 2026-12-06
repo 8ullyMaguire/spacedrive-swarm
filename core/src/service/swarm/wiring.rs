@@ -10,7 +10,8 @@
 /// the precondition for.
 #[test]
 fn the_coverage_action_is_registered_for_dispatch() {
-	let registered = crate::infra::wire::registry::LIBRARY_ACTIONS.contains_key("archive.coverage");
+	let registered = crate::infra::wire::registry::LIBRARY_ACTIONS
+		.contains_key("action:archive.coverage.input");
 	assert!(
 		registered,
 		"archive.coverage is not in LIBRARY_ACTIONS, so no client could reach it; \

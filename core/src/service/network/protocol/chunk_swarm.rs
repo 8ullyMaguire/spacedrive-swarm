@@ -223,6 +223,24 @@ mod tests {
 		assert!(sd_backup_format::ids::ObjectName::parse(&"ab".repeat(32)).is_ok());
 	}
 
+	/// Deterministic pseudo-random bytes — xorshift64, so the vector is identical on every run
+	/// and on every platform, and no `rand` dependency is dragged into core's tests for it.
+	///
+	/// Realistic content matters here, not because randomness is special but because it is
+	/// incompressible: FastCDC places boundaries by content, and a repeating pattern gives it
+	/// nothing to find.
+	fn pseudo_random(n: usize) -> Vec<u8> {
+		let mut s: u64 = 0x2545_F491_4F6C_DD1D;
+		(0..n)
+			.map(|_| {
+				s ^= s << 13;
+				s ^= s >> 7;
+				s ^= s << 17;
+				(s & 0xFF) as u8
+			})
+			.collect()
+	}
+
 	/// Drive the real `handle_stream` over an in-memory duplex pair.
 	///
 	/// This is gate A2 in miniature: a second participant asks a first one for a chunk by
@@ -258,10 +276,26 @@ mod tests {
 		let dir = std::env::temp_dir().join(format!("swarm-a2-{}", uuid::Uuid::new_v4()));
 		let store = Arc::new(crate::service::swarm::store::ChunkStore::new(&dir));
 
-		// A body large enough to span a real chunk boundary rather than one tiny frame.
-		let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+		// `CDC_MIN` is 256 KiB, so anything smaller than that is a single chunk. 3 MiB spans
+		// several at the average size and still fits `MAX_CHUNK_OBJECT` for the one chunk sent.
+		//
+		// Pseudo-random, not `(i % 251)`: measured that a periodic body yields ONE chunk at
+		// 3 MB (FastCDC's gear hash finds no boundary in a repeating pattern), while
+		// pseudo-random bytes give 3. A test that fed a periodic body would be asserting
+		// something about the pattern, not about the chunker.
+		let body = pseudo_random(3_000_000);
 		let chunks = crate::service::swarm::store::chunk_file(&body).expect("chunking");
-		assert!(chunks.len() > 1, "the body must span more than one chunk");
+		assert!(
+			chunks.len() > 1,
+			"a 3 MB pseudo-random body must span more than one chunk; got {}",
+			chunks.len()
+		);
+
+		// And the chunk list must reassemble into the original, or "chunk-by-chunk with
+		// identical bytes" is a claim about a lossy transform.
+		let reassembled: Vec<u8> = chunks.iter().flat_map(|(_, b)| b.clone()).collect();
+		assert_eq!(reassembled.len(), body.len(), "chunking lost bytes");
+		assert!(reassembled == body, "reassembly must be byte-identical to the input");
 
 		let (first_cid, first_bytes) = chunks[0].clone();
 		store.put(&first_cid, &first_bytes).await.expect("put");
