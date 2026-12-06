@@ -68,13 +68,26 @@ impl ChunkStore {
 
 	pub async fn get(&self, cid: &ObjectName) -> Result<Vec<u8>, StoreError> {
 		let path = self.path_of(cid);
-		match tokio::fs::read(&path).await {
-			Ok(bytes) => Ok(bytes),
+		let bytes = match tokio::fs::read(&path).await {
+			Ok(bytes) => bytes,
 			Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-				Err(StoreError::Missing(cid.to_string()))
+				return Err(StoreError::Missing(cid.to_string()));
 			}
-			Err(e) => Err(StoreError::Io(e)),
-		}
+			Err(e) => return Err(StoreError::Io(e)),
+		};
+
+		// Verify on read, not just on write. A chunk file can rot after `put` — a bad sector, a
+		// truncated copy, a hand edit — and `put`'s check only ever ran once, at write time.
+		// Without this, a corrupted chunk on disk is relayed to every peer that asks, which is
+		// worse than not holding it: the name promises bytes this node no longer has.
+		//
+		// BLAKE3 hashes at GB/s, so a 1 MiB chunk costs well under a millisecond against the
+		// disk read that just happened. There is no performance argument for trusting the disk.
+		check_name(cid, &bytes).map_err(|_| StoreError::Mismatch {
+			expected: cid.to_string(),
+		})?;
+
+		Ok(bytes)
 	}
 
 	pub async fn has(&self, cid: &ObjectName) -> bool {
