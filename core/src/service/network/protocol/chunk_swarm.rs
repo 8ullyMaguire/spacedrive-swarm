@@ -338,7 +338,10 @@ mod tests {
 		store: Arc<crate::service::swarm::store::ChunkStore>,
 		request: SwarmRequest,
 	) -> Option<SwarmResponse> {
-		let (client, server) = tokio::io::duplex(64 * 1024);
+		// The buffer must hold a whole chunk: the handler writes the header and then the raw
+		// bytes in one go, and a reader that stops after the header leaves the handler blocked
+		// in `write_all` forever. `MAX_CHUNK_BYTES` plus a frame's headroom.
+		let (client, server) = tokio::io::duplex(MAX_CHUNK_BYTES as usize + MAX_SWARM_FRAME as usize);
 		let (server_read, server_write) = tokio::io::split(server);
 		let handler = ChunkSwarmHandler::new(store);
 		let remote = EndpointId::from_bytes(&[0u8; 32]).expect("a zero key is a valid id");
@@ -352,6 +355,15 @@ mod tests {
 		let (mut read, mut write) = tokio::io::split(client);
 		write_frame(&mut write, &request).await.expect("sending request");
 		let response = read_frame::<SwarmResponse>(&mut read).await.ok();
+
+		// Drain the payload. Without this the server is still writing into a full pipe when
+		// we await it below, and the test hangs instead of failing — which tells a reader
+		// nothing. Reading the announced bytes is also the assertion the caller wants.
+		if let Some(SwarmResponse::Chunk { len }) = &response {
+			let mut sink = vec![0u8; *len as usize];
+			let _ = read.read_exact(&mut sink).await;
+		}
+
 		drop(write);
 		let _ = serving.await;
 		response
@@ -479,9 +491,19 @@ mod tests {
 		}
 		let (cid, expected) = chunks[0].clone();
 		assert!(!store_b.has(&cid).await, "B must not already hold it");
+		// Pin the payload above a small pipe's size. `fetch_chunk` drains as it reads, so this
+		// test would still pass against a 64 KB duplex with a small chunk — and then a
+		// regression that stopped draining would go unnoticed until a real 16 MiB chunk.
+		assert!(
+			expected.len() > 64 * 1024,
+			"the fetched chunk must be large enough to exceed a small pipe; got {} bytes",
+			expected.len()
+		);
 
-		// A serves on one end of a duplex pair; B dials on the other.
-		let (client, server) = tokio::io::duplex(64 * 1024);
+		// A serves on one end of a duplex pair; B dials on the other. The buffer holds a whole
+		// chunk for the same reason `serve_one` does: a pipe smaller than the payload
+		// deadlocks the writer rather than failing the test.
+		let (client, server) = tokio::io::duplex(MAX_CHUNK_BYTES as usize + MAX_SWARM_FRAME as usize);
 		let (server_read, server_write) = tokio::io::split(server);
 		let serving = {
 			let handler = ChunkSwarmHandler::new(store_a);
