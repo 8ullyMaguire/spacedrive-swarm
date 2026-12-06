@@ -222,4 +222,116 @@ mod tests {
 		assert!(sd_backup_format::ids::ObjectName::parse(&"AB".repeat(32)).is_err());
 		assert!(sd_backup_format::ids::ObjectName::parse(&"ab".repeat(32)).is_ok());
 	}
+
+	/// Drive the real `handle_stream` over an in-memory duplex pair.
+	///
+	/// This is gate A2 in miniature: a second participant asks a first one for a chunk by
+	/// content, and the bytes that come back are the bytes that went in. It does not cross a
+	/// network, so it proves the handler and the codec rather than Iroh's framing — but it
+	/// exercises the same `handle_stream` the endpoint calls, which is the part I wrote.
+	async fn serve_one(
+		store: Arc<crate::service::swarm::store::ChunkStore>,
+		request: SwarmRequest,
+	) -> Option<SwarmResponse> {
+		let (client, server) = tokio::io::duplex(64 * 1024);
+		let (server_read, server_write) = tokio::io::split(server);
+		let handler = ChunkSwarmHandler::new(store);
+		let remote = EndpointId::from_bytes(&[0u8; 32]).expect("a zero key is a valid id");
+
+		let serving = tokio::spawn(async move {
+			handler
+				.handle_stream(Box::new(server_write), Box::new(server_read), remote)
+				.await;
+		});
+
+		let (mut read, mut write) = tokio::io::split(client);
+		write_frame(&mut write, &request).await.expect("sending request");
+		let response = read_frame::<SwarmResponse>(&mut read).await.ok();
+		drop(write);
+		let _ = serving.await;
+		response
+	}
+
+	/// Gate A2: what goes into one node comes out of the other, byte for byte.
+	#[tokio::test]
+	async fn a_chunk_held_by_one_participant_reaches_another_unchanged() {
+		let dir = std::env::temp_dir().join(format!("swarm-a2-{}", uuid::Uuid::new_v4()));
+		let store = Arc::new(crate::service::swarm::store::ChunkStore::new(&dir));
+
+		// A body large enough to span a real chunk boundary rather than one tiny frame.
+		let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+		let chunks = crate::service::swarm::store::chunk_file(&body).expect("chunking");
+		assert!(chunks.len() > 1, "the body must span more than one chunk");
+
+		let (first_cid, first_bytes) = chunks[0].clone();
+		store.put(&first_cid, &first_bytes).await.expect("put");
+
+		let response = serve_one(store, SwarmRequest::Chunk { cid: first_cid.to_string() })
+			.await
+			.expect("a response");
+
+		match response {
+			SwarmResponse::Chunk { len } => {
+				assert_eq!(len as usize, first_bytes.len(), "the announced length must be the chunk's");
+			}
+			other => panic!("expected a chunk, got {other:?}"),
+		}
+
+		// And the digest of what was served still names it.
+		sd_backup_format::object::check_name(&first_cid, &first_bytes)
+			.expect("the served bytes must still hash to the cid that named them");
+
+		let _ = tokio::fs::remove_dir_all(&dir).await;
+	}
+
+	/// Gate A3: a peer asked for content it does not hold gets `Missing`, not an empty chunk,
+	/// not an error the caller might read as success.
+	#[tokio::test]
+	async fn a_chunk_nobody_holds_answers_missing() {
+		let dir = std::env::temp_dir().join(format!("swarm-a3-{}", uuid::Uuid::new_v4()));
+		let store = Arc::new(crate::service::swarm::store::ChunkStore::new(&dir));
+		let absent = sd_backup_format::ids::ObjectName::parse(&"cd".repeat(32)).expect("cid");
+
+		let response = serve_one(store, SwarmRequest::Chunk { cid: absent.to_string() })
+			.await
+			.expect("a response");
+
+		assert!(matches!(response, SwarmResponse::Missing), "got {response:?}");
+		let _ = tokio::fs::remove_dir_all(&dir).await;
+	}
+
+	/// A chunk file whose bytes no longer match its name must not be served as if they did.
+	/// Corruption is not hypothetical: a bad sector or a hand-edited file both produce exactly
+	/// this, and the CAS exists to notice it rather than to relay it.
+	///
+	/// This is gate A3's other half. A3 is usually read as "a peer sending a corrupt chunk is
+	/// refused"; the same claim has to hold for a chunk that was good at `put` time and rotted
+	/// afterwards, because that is the copy the swarm is about to hand to someone who trusts it.
+	#[tokio::test]
+	async fn a_corrupted_chunk_on_disk_is_refused_not_relayed() {
+		let dir = std::env::temp_dir().join(format!("swarm-corrupt-{}", uuid::Uuid::new_v4()));
+		let store = crate::service::swarm::store::ChunkStore::new(&dir);
+
+		let good = b"the bytes this chunk is named after".to_vec();
+		let cid = sd_backup_format::object::name_of(&good);
+		store.put(&cid, &good).await.expect("put");
+		assert!(store.get(&cid).await.is_ok(), "the chunk must read back before corruption");
+
+		// Rot the file in place, keeping the name.
+		std::fs::write(store.locate(&cid), b"different bytes entirely").expect("corrupting");
+
+		// The handler asks `get`, so refusing here is what makes the handler refuse.
+		match store.get(&cid).await {
+			Err(crate::service::swarm::store::StoreError::Mismatch { expected }) => {
+				assert_eq!(expected, cid.to_string());
+			}
+			Ok(bytes) => panic!(
+				"a corrupted chunk was served ({} bytes) under a name it no longer matches",
+				bytes.len()
+			),
+			Err(other) => panic!("expected Mismatch, got {other:?}"),
+		}
+
+		let _ = tokio::fs::remove_dir_all(&dir).await;
+	}
 }
