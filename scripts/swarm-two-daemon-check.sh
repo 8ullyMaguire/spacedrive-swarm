@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Two-daemon swarm check on loopback: A holds a chunk, B fetches it by cid, B's bytes must
+# be identical to A's.
+#
+# This is gate A2-net. It exists because every other swarm test drives the handler through a
+# duplex pipe, which proves the handler and the frame codec and nothing about Iroh carrying
+# the stream. This script is the part that crosses a real socket.
+#
+# One host, two daemons, two data dirs, two Iroh endpoints. Iroh does relay-assisted NAT
+# traversal, but two endpoints on one machine reach each other directly over loopback, so no
+# relay is required for the gate to be meaningful.
+#
+# Usage: scripts/swarm-two-daemon-check.sh
+# Exit 0 only when B's stored bytes hash to the cid B asked for, and they equal A's chunk.
+
+set -uo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="$REPO/target/debug"
+SD_SERVER="${SD_SERVER:-$BIN/sd-server}"
+SD_CLI="${SD_CLI:-$BIN/sd-cli}"
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/swarm-2node.XXXXXX")"
+A_DIR="$WORK/a"
+B_DIR="$WORK/b"
+mkdir -p "$A_DIR" "$B_DIR"
+
+PIDS=()
+cleanup() {
+	# Kill both daemons and drop the temp dirs. Never leave a daemon behind: a stray one holds
+	# a port and an Iroh identity, and the next run then fails for the wrong reason.
+	for pid in "${PIDS[@]:-}"; do
+		[ -n "${pid:-}" ] && kill "$pid" 2>/dev/null
+	done
+	wait 2>/dev/null
+	[ "${KEEP:-0}" = "1" ] || rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+say() { echo "--- $*"; }
+
+[ -x "$SD_SERVER" ] || fail "no sd-server at $SD_SERVER (cargo build -p sd-server)"
+[ -x "$SD_CLI" ] || fail "no sd-cli at $SD_CLI (cargo build -p sd-cli)"
+
+say "booting daemons"
+# Distinct ports and distinct data dirs. `--p2p true` is the default but stated so the gate
+# cannot silently pass with networking off.
+"$SD_SERVER" --data-dir "$A_DIR" --port 18081 --p2p true >"$WORK/a.log" 2>&1 &
+PIDS+=($!)
+"$SD_SERVER" --data-dir "$B_DIR" --port 18082 --p2p true >"$WORK/b.log" 2>&1 &
+PIDS+=($!)
+
+for port in 18081 18082; do
+	for _ in $(seq 1 60); do
+		if curl -fsS "http://127.0.0.1:$port/health" >/dev/null 2>&1; then break; fi
+		sleep 0.5
+	done
+	curl -fsS "http://127.0.0.1:$port/health" >/dev/null 2>&1 || {
+		echo "--- a.log ---"; tail -20 "$WORK/a.log"
+		echo "--- b.log ---"; tail -20 "$WORK/b.log"
+		fail "daemon on $port never became healthy"
+	}
+done
+say "both daemons healthy"
+
+say "node ids"
+A_ID="$("$SD_CLI" --port 18081 network status --json 2>/dev/null | sed -n 's/.*"node_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+B_ID="$("$SD_CLI" --port 18082 network status --json 2>/dev/null | sed -n 's/.*"node_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+[ -n "$A_ID" ] || fail "could not read A's node id from network status"
+[ -n "$B_ID" ] || fail "could not read B's node id from network status"
+[ "$A_ID" != "$B_ID" ] || fail "both daemons report the same node id ($A_ID)"
+echo "A=$A_ID"
+echo "B=$B_ID"
+
+# The chunk A will hold. B's copy must hash to the same name.
+CHUNK="$WORK/chunk.bin"
+head -c 300000 /dev/urandom >"$CHUNK"
+# The cid MUST come from the project's own hasher (`sd_backup_format::object::name_of`),
+# not b3sum or a python module: those are second implementations of the naming rule, and a
+# gate that names a chunk differently from the store proves nothing.
+CID="$("$REPO/scripts/chunk-cid.sh" "$CHUNK")" || fail "chunk-cid.sh failed"
+[ ${#CID} -eq 64 ] || fail "cid should be 64 hex chars, got '${CID}'"
+echo "cid=$CID"
+
+say "A ingests the chunk into its CAS"
+# The swarm has no 'put from a local file' action yet — that is the ingest path, a separate
+# task. This script therefore writes the chunk straight into A's CAS layout, which is
+# <data>/archive/objects/<cid>. Doing it by hand keeps this gate about the *network* rather
+# than about an ingest action that does not exist, and the CAS layout is a documented
+# constant (`store::store_root`).
+A_OBJ="$A_DIR/archive/objects/$CID"
+mkdir -p "$(dirname "$A_OBJ")"
+cp "$CHUNK" "$A_OBJ"
+say "A holds $A_OBJ"
+
+say "B fetches by cid from A"
+"$SD_CLI" --port 18082 archive fetch "$CID" "$A_ID" || fail "fetch action failed"
+[ -f "$B_DIR/archive/objects/$CID" ] || fail "B has no object at archive/objects/$CID after fetching"
+
+say "comparing bytes"
+A_SUM="$(sha256sum "$CHUNK" | cut -d' ' -f1)"
+B_SUM="$(sha256sum "$B_DIR/archive/objects/$CID" | cut -d' ' -f1)"
+echo "A sha256=$A_SUM"
+echo "B sha256=$B_SUM"
+[ "$A_SUM" = "$B_SUM" ] || fail "bytes differ across the two nodes"
+
+say "A2-net PASS: B fetched $CID over Iroh with identical bytes"
