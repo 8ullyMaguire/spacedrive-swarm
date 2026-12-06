@@ -28,5 +28,7 @@
 //! just spent.
 
 pub mod coverage;
+pub mod fetch;
 
 pub use coverage::{CoverageAction, CoverageInput, CoverageOutput};
+pub use fetch::{FetchAction, FetchInput, FetchOutput};

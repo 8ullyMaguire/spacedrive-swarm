@@ -15,7 +15,7 @@ use comfy_table::{presets::UTF8_BORDERS_ONLY, Attribute, Cell, Table};
 use crate::context::Context;
 use crate::util::prelude::*;
 
-use sd_core::ops::archive::{CoverageInput, CoverageOutput};
+use sd_core::ops::archive::{CoverageInput, CoverageOutput, FetchInput, FetchOutput};
 
 use self::args::*;
 
@@ -23,12 +23,31 @@ use self::args::*;
 pub enum ArchiveCmd {
 	/// Report how much of a pack has enough holders, in basis points
 	Coverage(CoverageArgs),
+	/// Pull one chunk from a peer into this node's content-addressed store
+	Fetch(FetchArgs),
 }
 
 pub async fn run(ctx: &Context, cmd: ArchiveCmd) -> Result<()> {
 	match cmd {
 		ArchiveCmd::Coverage(args) => run_coverage(ctx, args).await,
+		ArchiveCmd::Fetch(args) => run_fetch(ctx, args).await,
 	}
+}
+
+async fn run_fetch(ctx: &Context, args: FetchArgs) -> Result<()> {
+	let input: FetchInput = args.into();
+	let out: FetchOutput = execute_action!(ctx, input);
+
+	print_output!(ctx, &out, |o: &FetchOutput| {
+		// The destination is the CAS, and saying so is the point: a reader must never wonder
+		// whether this command wrote into a source tree.
+		println!(
+			"stored {} bytes for {} in the content-addressed archive",
+			o.bytes, o.cid
+		);
+	});
+
+	Ok(())
 }
 
 async fn run_coverage(ctx: &Context, args: CoverageArgs) -> Result<()> {

@@ -54,6 +54,93 @@ pub enum SwarmResponse {
 	Missing,
 }
 
+/// The other half of the protocol: this node as a *client* of someone else's swarm.
+///
+/// `ChunkSwarmHandler` serves; this asks. Both live here so the two halves of one wire format
+/// cannot drift apart, which is the failure mode a protocol has when request and response
+/// types are maintained in separate files.
+///
+/// The dial itself is deliberately not here: `fetch_chunk` takes an already-open connection's
+/// streams, so it can be driven over Iroh in production and over a duplex pair in a test
+/// without either side knowing which. Dialling is the endpoint's job (see
+/// `remote_ops::call` for the shape) and re-implementing it here would be a second connection
+/// policy.
+pub mod client {
+	use super::*;
+
+	/// Why a fetch did not produce a chunk.
+	#[derive(Debug, thiserror::Error)]
+	pub enum FetchError {
+		#[error("frame: {0}")]
+		Frame(#[from] anyhow::Error),
+		/// The peer answered `Missing`: it does not hold this chunk.
+		#[error("peer does not hold {0}")]
+		NotHeld(String),
+		/// The peer answered, but the bytes do not hash to the cid that was asked for.
+		///
+		/// This is the refusal the whole design exists for. A peer cannot inject a chunk by
+		/// answering for it, and a corrupt transfer cannot become a stored chunk.
+		#[error("peer served corrupt bytes for {cid}")]
+		Corrupt { cid: String },
+		#[error("peer announced {announced} bytes for a {MAX_CHUNK_BYTES}-byte cap")]
+		TooLarge { announced: u64 },
+	}
+
+	/// Ask one peer for one chunk and write it into our own CAS.
+	///
+	/// The write goes to `store` — this node's content-addressed directory — and nowhere
+	/// else. There is no parameter that names a destination: a fetch cannot land in anyone's
+	/// source tree, because no code path here knows what a source tree is.
+	///
+	/// Order matters. The bytes are verified *before* `put`, so a peer that serves garbage
+	/// never causes a single byte to be written; and `put` verifies again, so a disagreement
+	/// between here and there surfaces as an error rather than as a stored lie.
+	pub async fn fetch_chunk(
+		send: &mut (impl AsyncWriteExt + Unpin),
+		recv: &mut (impl AsyncReadExt + Unpin),
+		cid: &str,
+		store: &ChunkStore,
+	) -> Result<usize, FetchError> {
+		// Parse before asking: a cid that is not one would be answered `Missing` anyway, and
+		// asking for it wastes a round trip on a peer that may be counting them.
+		let name = sd_backup_format::ids::ObjectName::parse(cid)
+			.map_err(|_| FetchError::NotHeld(cid.to_string()))?;
+
+		write_frame(send, &SwarmRequest::Chunk { cid: cid.to_string() }).await?;
+
+		match read_frame::<SwarmResponse>(recv).await? {
+			SwarmResponse::Missing => Err(FetchError::NotHeld(cid.to_string())),
+			SwarmResponse::Hold { .. } => Err(FetchError::Frame(anyhow::anyhow!(
+				"peer answered a hold list to a chunk request"
+			))),
+			SwarmResponse::Chunk { len } => {
+				// Refuse an impossible length before allocating. A peer that announces 16 EB
+				// must not be able to make us ask the allocator for it.
+				if len > MAX_CHUNK_BYTES {
+					return Err(FetchError::TooLarge { announced: len });
+				}
+				let mut bytes = vec![0u8; len as usize];
+				recv.read_exact(&mut bytes).await.map_err(anyhow::Error::from)?;
+
+				// Verify before write. `check_name` is the same function `put` will use, so a
+				// corrupt transfer is refused here with a precise error instead of failing
+				// later as a store error that looks like our own bug.
+				if sd_backup_format::object::check_name(&name, &bytes).is_err() {
+					return Err(FetchError::Corrupt {
+						cid: cid.to_string(),
+					});
+				}
+
+				store
+					.put(&name, &bytes)
+					.await
+					.map_err(|e| FetchError::Frame(anyhow::anyhow!("storing {cid}: {e}")))?;
+				Ok(bytes.len())
+			}
+		}
+	}
+}
+
 /// Serves chunks out of this node's content-addressed store.
 pub struct ChunkSwarmHandler {
 	store: Arc<ChunkStore>,
@@ -366,6 +453,103 @@ mod tests {
 			Err(other) => panic!("expected Mismatch, got {other:?}"),
 		}
 
+		let _ = tokio::fs::remove_dir_all(&dir).await;
+	}
+
+	/// Gate A2, the whole sentence: a *second participant* fetches a chunk from a first and the
+	/// bytes it ends up holding are identical to the first's.
+	///
+	/// `serve_one` above proves the handler answers. This proves the client stores what it
+	/// received, in its own store — which is the difference between "the bytes crossed" and
+	/// "the second node now holds the content".
+	#[tokio::test]
+	async fn a_second_participant_fetches_a_chunk_into_its_own_store() {
+		// Node A: has the chunk.
+		let dir_a = std::env::temp_dir().join(format!("swarm-a-{}", uuid::Uuid::new_v4()));
+		let store_a = Arc::new(crate::service::swarm::store::ChunkStore::new(&dir_a));
+
+		// Node B: empty, and stays empty of anything but CAS output.
+		let dir_b = std::env::temp_dir().join(format!("swarm-b-{}", uuid::Uuid::new_v4()));
+		let store_b = crate::service::swarm::store::ChunkStore::new(&dir_b);
+
+		let body = pseudo_random(3_000_000);
+		let chunks = crate::service::swarm::store::chunk_file(&body).expect("chunking");
+		for (cid, bytes) in &chunks {
+			store_a.put(cid, bytes).await.expect("A stores its own chunk");
+		}
+		let (cid, expected) = chunks[0].clone();
+		assert!(!store_b.has(&cid).await, "B must not already hold it");
+
+		// A serves on one end of a duplex pair; B dials on the other.
+		let (client, server) = tokio::io::duplex(64 * 1024);
+		let (server_read, server_write) = tokio::io::split(server);
+		let serving = {
+			let handler = ChunkSwarmHandler::new(store_a);
+			let remote = EndpointId::from_bytes(&[0u8; 32]).expect("a zero key is a valid id");
+			tokio::spawn(async move {
+				handler
+					.handle_stream(Box::new(server_write), Box::new(server_read), remote)
+					.await;
+			})
+		};
+
+		let (mut b_read, mut b_write) = tokio::io::split(client);
+		let written = client::fetch_chunk(&mut b_write, &mut b_read, &cid.to_string(), &store_b)
+			.await
+			.expect("B fetches the chunk");
+
+		assert_eq!(written, expected.len(), "B wrote the chunk's full length");
+		assert!(store_b.has(&cid).await, "B must now hold the chunk");
+		let on_b = store_b.get(&cid).await.expect("B reads back what it fetched");
+		assert!(on_b == expected, "the bytes B holds must be identical to A's");
+
+		drop(b_write);
+		let _ = serving.await;
+		let _ = tokio::fs::remove_dir_all(&dir_a).await;
+		let _ = tokio::fs::remove_dir_all(&dir_b).await;
+	}
+
+	/// The client refuses a peer that answers with bytes that do not hash to what was asked
+	/// for — and writes nothing. `put` is never reached, so a corrupt peer cannot leave a
+	/// partial or wrong chunk in our store.
+	#[tokio::test]
+	async fn a_peer_serving_corrupt_bytes_is_refused_and_nothing_is_stored() {
+		let dir = std::env::temp_dir().join(format!("swarm-liar-{}", uuid::Uuid::new_v4()));
+		let store = crate::service::swarm::store::ChunkStore::new(&dir);
+
+		let wanted = sd_backup_format::object::name_of(b"the bytes I actually asked for");
+		let lie = b"completely different bytes".to_vec();
+
+		// A hostile server: answers `Chunk { len }` for the cid, then sends bytes that do not
+		// match it. No handler involved — this is a peer, not our own code.
+		let (client, server) = tokio::io::duplex(64 * 1024);
+		let (mut server_read, mut server_write) = tokio::io::split(server);
+		let liar = tokio::spawn(async move {
+			let _: SwarmRequest = read_frame(&mut server_read).await.expect("a request");
+			write_frame(
+				&mut server_write,
+				&SwarmResponse::Chunk {
+					len: lie.len() as u64,
+				},
+			)
+			.await
+			.expect("a header");
+			server_write.write_all(&lie).await.expect("the lie");
+		});
+
+		let (mut read, mut write) = tokio::io::split(client);
+		let result = client::fetch_chunk(&mut write, &mut read, &wanted.to_string(), &store).await;
+
+		match result {
+			Err(client::FetchError::Corrupt { cid }) => assert_eq!(cid, wanted.to_string()),
+			other => panic!("expected Corrupt, got {other:?}"),
+		}
+		assert!(
+			!store.has(&wanted).await,
+			"a corrupt fetch must not leave the cid holding anything"
+		);
+
+		let _ = liar.await;
 		let _ = tokio::fs::remove_dir_all(&dir).await;
 	}
 }
