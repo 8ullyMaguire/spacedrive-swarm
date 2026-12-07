@@ -164,3 +164,23 @@ echo "B sha256=$B_SUM"
 [ "$A_SUM" = "$B_SUM" ] || fail "bytes differ across the two nodes"
 
 say "A2-net PASS: B fetched $CID over Iroh with identical bytes"
+
+# --- A3-net: a corrupted chunk is refused, not counted -------------------------------
+#
+# Corrupt A's copy after the successful fetch and ask again. The store verifies on read,
+# so A should answer Missing rather than relay bytes whose name it can no longer honour.
+# This is the property the whole design exists for, and it is a *live* claim: the fetch
+# above proves the happy path, this one proves the refusal travels.
+say "A3-net: corrupting A's copy and asking again"
+printf 'corruption' >>"$A_OBJ"
+B_OBJ="$B_DIR/archive/objects/${CID:0:2}/$CID"
+BEFORE_SUM="$(sha256sum "$B_OBJ" | cut -d' ' -f1)"
+if "$SD_CLI" --instance swarmcheckb archive fetch "$CID" "$A_ID" 2>"$WORK/a3.err"; then
+	fail "A served a corrupted chunk instead of refusing it"
+fi
+grep -qi "does not hold\|corrupt\|mismatch" "$WORK/a3.err" \
+	|| { cat "$WORK/a3.err"; fail "A3 failed, but not with a refusal we recognise"; }
+AFTER_SUM="$(sha256sum "$B_OBJ" | cut -d' ' -f1)"
+[ "$BEFORE_SUM" = "$AFTER_SUM" ] || fail "the refused fetch overwrote B's good copy"
+echo "refusal: $(tail -1 "$WORK/a3.err")"
+say "A3-net PASS: A refused corrupted bytes, B's stored copy untouched"
