@@ -15,7 +15,9 @@ use comfy_table::{presets::UTF8_BORDERS_ONLY, Attribute, Cell, Table};
 use crate::context::Context;
 use crate::util::prelude::*;
 
-use sd_core::ops::archive::{CoverageInput, CoverageOutput, FetchInput, FetchOutput};
+use sd_core::ops::archive::{
+	CoverageInput, CoverageOutput, FetchInput, FetchOutput, PackInput, PackOutput,
+};
 
 use self::args::*;
 
@@ -25,13 +27,26 @@ pub enum ArchiveCmd {
 	Coverage(CoverageArgs),
 	/// Pull one chunk from a peer into this node's content-addressed store
 	Fetch(FetchArgs),
+	/// Record which chunks a pack is supposed to contain
+	Pack(PackArgs),
 }
 
 pub async fn run(ctx: &Context, cmd: ArchiveCmd) -> Result<()> {
 	match cmd {
 		ArchiveCmd::Coverage(args) => run_coverage(ctx, args).await,
 		ArchiveCmd::Fetch(args) => run_fetch(ctx, args).await,
+		ArchiveCmd::Pack(args) => run_pack(ctx, args).await,
 	}
+}
+
+async fn run_pack(ctx: &Context, args: PackArgs) -> Result<()> {
+	let input: PackInput = args.into();
+	let out: PackOutput = execute_action!(ctx, input);
+
+	print_output!(ctx, &out, |o: &PackOutput| {
+		println!("recorded {} chunks for pack {}", o.chunks, o.manifest);
+	});
+	Ok(())
 }
 
 async fn run_fetch(ctx: &Context, args: FetchArgs) -> Result<()> {

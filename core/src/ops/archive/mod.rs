@@ -29,6 +29,8 @@
 
 pub mod coverage;
 pub mod fetch;
+pub mod pack;
 
 pub use coverage::{CoverageAction, CoverageInput, CoverageOutput};
 pub use fetch::{FetchAction, FetchInput, FetchOutput};
+pub use pack::{PackAction, PackInput, PackOutput};

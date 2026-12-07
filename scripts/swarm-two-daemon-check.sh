@@ -191,6 +191,44 @@ else
 	echo "SKIP A5-ev: no library db at $B_DIR/libraries or no sqlite3"
 fi
 
+# --- A4-net: coverage moves because of a real transfer -------------------------------
+#
+# The end of the loop, and the one thing none of the earlier gates could show. Publish a
+# 3-chunk pack on B (only one of its chunks is actually held by anybody), fetch that one from
+# A, and watch coverage go from 0 to 3333 basis points — one chunk of three safe.
+#
+# 0 is the expected starting state and it must be 0, not 10000: that was the bug.
+say "A4-net: publishing a 3-chunk pack and moving its coverage with one fetch"
+COV_PACK="cov-pack-$CID"
+OTHER1="$(printf 'a%.0s' {1..64})"
+OTHER2="$(printf 'b%.0s' {1..64})"
+# Give the other two chunks well-formed but distinct cids. They are never fetched, so they are
+# "supposed to exist and nobody holds them" — exactly the case the old denominator dropped.
+"$SD_CLI" --instance swarmcheckb archive pack "$COV_PACK" --cid "$CID" --cid "$OTHER1" --cid "$OTHER2" \
+	|| fail "archive pack failed"
+# --min-replicas 1 is stated explicitly: the policy is part of the question, and the default
+# of 2 would make one holder "unsafe" and the expected number 0, which is a different claim.
+COV0="$("$SD_CLI" --instance swarmcheckb --format json archive coverage "$COV_PACK" --min-replicas 1 2>/dev/null \
+	| perl -ne 'print $1 if /"coverage_bp":\s*(\d+)/' | head -1)"
+[ -n "$COV0" ] || { "$SD_CLI" --instance swarmcheckb archive coverage "$COV_PACK" --min-replicas 1; fail "coverage did not answer"; }
+echo "coverage before fetch: ${COV0} bp"
+[ "$COV0" = "0" ] || fail "a pack with no observed holders must be 0 bp, got $COV0 (the old bug read 10000)"
+
+"$SD_CLI" --instance swarmcheckb archive fetch "$CID" "$A_ID" --manifest "$COV_PACK" \
+	|| fail "fetch for coverage failed"
+COV1="$("$SD_CLI" --instance swarmcheckb --format json archive coverage "$COV_PACK" --min-replicas 1 2>/dev/null \
+	| perl -ne 'print $1 if /"coverage_bp":\s*(\d+)/' | head -1)"
+echo "coverage after fetch:  ${COV1} bp (expect 3333: one of three chunks safe at min-replicas=1)"
+[ "$COV1" = "3333" ] || fail "coverage should be 3333 bp after one of three chunks is held at min-replicas=1, got $COV1"
+
+# And at the default policy of 2 the same pack is still 0: one holder is not two. Both numbers
+# together are the proof that the policy drives the answer, not the holder count.
+COV2="$("$SD_CLI" --instance swarmcheckb --format json archive coverage "$COV_PACK" --min-replicas 2 2>/dev/null \
+	| perl -ne 'print $1 if /"coverage_bp":\s*(\d+)/' | head -1)"
+echo "coverage at min-replicas=2: ${COV2} bp (expect 0: one holder is not two)"
+[ "$COV2" = "0" ] || fail "at min-replicas=2 one holder must not count as safe, got $COV2"
+say "A4-net PASS: coverage moved 0 -> 3333 because of a real transfer"
+
 say "A3-net: corrupting A's copy and asking again"
 printf 'corruption' >>"$A_OBJ"
 B_OBJ="$B_DIR/archive/objects/${CID:0:2}/$CID"

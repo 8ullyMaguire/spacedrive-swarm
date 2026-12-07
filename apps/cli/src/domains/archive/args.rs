@@ -1,6 +1,6 @@
 use clap::Args;
 
-use sd_core::ops::archive::{CoverageInput, FetchInput};
+use sd_core::ops::archive::{CoverageInput, FetchInput, PackInput};
 
 #[derive(Args, Debug)]
 pub struct CoverageArgs {
@@ -41,6 +41,25 @@ impl From<FetchArgs> for FetchInput {
 			cid: args.cid,
 			node_id: args.node_id,
 			manifest: args.manifest,
+		}
+	}
+}
+
+#[derive(Args, Debug)]
+pub struct PackArgs {
+	/// The pack's manifest id
+	pub manifest: String,
+
+	/// The chunk cids the pack contains, in order. Repeat the flag or pass many at once.
+	#[arg(long = "cid", required = true, num_args = 1..)]
+	pub cids: Vec<String>,
+}
+
+impl From<PackArgs> for PackInput {
+	fn from(args: PackArgs) -> Self {
+		Self {
+			manifest: args.manifest,
+			cids: args.cids,
 		}
 	}
 }
