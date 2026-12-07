@@ -43,6 +43,47 @@ fn the_coverage_action_reaches_type_generation() {
 	);
 }
 
+/// All eight archive actions, in both lists, by name.
+///
+/// The two tests above check `coverage` — the first action written — and would stay green if
+/// every action added after it were registered but never extracted, which is the exact failure
+/// they exist to prevent. This one enumerates the surface, so adding `archive.nine` without
+/// registering it fails here rather than in a generated file nobody diffs.
+#[test]
+fn every_archive_action_reaches_dispatch_and_type_generation() {
+	let expected = [
+		"archive.add",
+		"archive.coverage",
+		"archive.endangered",
+		"archive.fetch",
+		"archive.holders",
+		"archive.orphans",
+		"archive.pack",
+		"archive.pull",
+	];
+
+	let registered: Vec<&str> = crate::infra::wire::registry::LIBRARY_ACTIONS
+		.keys()
+		.filter_map(|k| k.strip_prefix("action:"))
+		.filter_map(|k| k.strip_suffix(".input"))
+		.collect();
+	let extracted: Vec<&str> = inventory::iter::<crate::infra::wire::type_extraction::TypeExtractorEntry>()
+		.map(|e| e.identifier)
+		.collect();
+
+	for action in expected {
+		assert!(
+			registered.contains(&action),
+			"{action} is not in LIBRARY_ACTIONS, so no client could dispatch it"
+		);
+		assert!(
+			extracted.contains(&action),
+			"{action} is not in the type-extractor inventory, so it appears in no generated \
+			 bindings and is reachable in Rust while invisible in every app"
+		);
+	}
+}
+
 /// The swarm must be off unless someone turned it on, and on when the file says nothing.
 /// This is the compiled default, which is what a fresh install gets.
 #[test]
