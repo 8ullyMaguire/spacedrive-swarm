@@ -48,6 +48,14 @@ say() { echo "--- $*"; }
 [ -x "$SD_SERVER" ] || fail "no sd-server at $SD_SERVER (cargo build -p sd-server)"
 [ -x "$SD_CLI" ] || fail "no sd-cli at $SD_CLI (cargo build -p sd-cli)"
 
+# Each run needs three pristine instances. Without this the gate is only repeatable by whoever
+# remembers to `rm -rf` them first: a leftover pack and its chunk rows make coverage read 10000
+# before any transfer, which looks like a pass and is the exact bug the coverage checks exist to
+# catch. Cleaned here rather than documented as a precondition.
+for instance in swarmchecka swarmcheckb swarmcheckc; do
+	rm -rf "$HOME/.spacedrive/instances/$instance"
+done
+
 say "booting daemons"
 # Two daemons on one host need two daemon *instances*, not two ports. Measured: `--port` moves
 # only the HTTP port, while the RPC socket that the CLI and the web UI actually talk to is
@@ -68,6 +76,10 @@ say "booting daemons"
 PIDS+=($!)
 "$SD_SERVER" --instance swarmcheckb --port 18082 --p2p >"$WORK/b.log" 2>&1 &
 PIDS+=($!)
+# C exists for one check: A5b needs *two* independent holders, and "two" cannot be faked by
+# the same node answering twice — the evidence table would record one holder, correctly.
+"$SD_SERVER" --instance swarmcheckc --port 18083 --p2p >"$WORK/c.log" 2>&1 &
+PIDS+=($!)
 
 # Wait for each daemon to report its socket, then probe that socket's HTTP (the server exposes
 # its port too). What matters for the gate is that both daemons are up and distinct.
@@ -83,6 +95,8 @@ wait_for_log "$WORK/a.log" "Spacedrive Server listening" \
 	|| { echo "--- a.log ---"; tail -25 "$WORK/a.log"; fail "daemon A never started listening"; }
 wait_for_log "$WORK/b.log" "Spacedrive Server listening" \
 	|| { echo "--- b.log ---"; tail -25 "$WORK/b.log"; fail "daemon B never started listening"; }
+wait_for_log "$WORK/c.log" "Spacedrive Server listening" \
+	|| { echo "--- c.log ---"; tail -25 "$WORK/c.log"; fail "daemon C never started listening"; }
 
 # Each daemon prints the data dir it actually used; instance dirs are derived, so read them.
 A_DIR="$(perl "$REPO/scripts/daemon-data-dir.pl" < "$WORK/a.log")"
@@ -121,11 +135,13 @@ wait_for_node_id() {
 
 A_ID="$(wait_for_node_id swarmchecka)" || fail "A never reported a node id (see a.log)"
 B_ID="$(wait_for_node_id swarmcheckb)" || fail "B never reported a node id (see b.log)"
+C_ID="$(wait_for_node_id swarmcheckc)" || fail "C never reported a node id (see c.log)"
 [ -n "$A_ID" ] || fail "could not read A's node id from network status"
 [ -n "$B_ID" ] || fail "could not read B's node id from network status"
 [ "$A_ID" != "$B_ID" ] || fail "both daemons report the same node id ($A_ID)"
 echo "A=$A_ID"
 echo "B=$B_ID"
+echo "C=$C_ID"
 
 # The chunk A will hold. B's copy must hash to the same name.
 CHUNK="$WORK/chunk.bin"
@@ -306,6 +322,37 @@ COV_FULL="$("$SD_CLI" --instance swarmcheckb --format json archive coverage "$PA
 echo "coverage after pull: ${COV_FULL} bp"
 [ "$COV_FULL" = "10000" ] || fail "a fully pulled pack at min-replicas=1 must read 10000, got $COV_FULL"
 say "A8-pull PASS: fetched $P_FETCHED, skipped $P_SKIPPED, pack complete on B"
+
+# --- A5b: a second node pulls, and its evidence is its own ----------------------------
+#
+# This started as "two holders satisfy min-replicas=2", which cannot be reached and the run
+# proved it. `chunk_locations` is per-library: B knows only the peers *B* fetched from, so a
+# third node pulling the same pack from A does not give B a second holder — it gives C one.
+# Getting two holders for the *same chunk* would need B to fetch a chunk it already holds,
+# which dedup refuses. So the honest assertions are the ones below, and the two-holder case
+# stays unrun until a re-verify path exists.
+say "A5b: a third node pulls the same pack, from the same peer"
+"$SD_CLI" --instance swarmcheckc archive holders "$PACK" "$A_ID" >/dev/null 2>&1 \
+	|| fail "C could not ask A what it holds"
+CPULL="$("$SD_CLI" --instance swarmcheckc archive pull "$PACK" --peer "$A_ID" 2>&1)" \
+	|| { echo "$CPULL"; fail "C could not pull the pack from A"; }
+echo "C pulled: $CPULL"
+
+# C now holds the pack, and its own coverage is complete at one replica...
+COV_C="$("$SD_CLI" --instance swarmcheckc --format json archive coverage "$PACK" --min-replicas 1 2>/dev/null \
+	| perl -ne 'print $1 if /"coverage_bp":\s*(\d+)/' | head -1)"
+echo "C's coverage after pulling: ${COV_C} bp"
+[ "$COV_C" = "10000" ] || fail "a node that pulled every chunk must read 10000, got $COV_C"
+
+# ...while B, which pulled only from A, still has *one* observed holder per chunk. The
+# evidence is per-node, so this number is unchanged by C's work — asserted, because a
+# "shared" evidence table would be a different (and worse) design.
+COV_B2="$("$SD_CLI" --instance swarmcheckb --format json archive coverage "$PACK" --min-replicas 2 2>/dev/null \
+	| perl -ne 'print $1 if /"coverage_bp":\s*(\d+)/' | head -1)"
+echo "B's coverage at min-replicas=2: ${COV_B2} bp (B observed one peer, so still 0)"
+[ "$COV_B2" = "0" ] \
+	|| fail "B observed only A, so two replicas must not be satisfied, got $COV_B2"
+say "A5b PASS: each node's evidence is its own; two-replica coverage needs a re-verify path"
 
 say "A3-net: corrupting A's copy and asking again"
 printf 'corruption' >>"$A_OBJ"
