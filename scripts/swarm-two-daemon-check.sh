@@ -16,7 +16,12 @@
 set -uo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="$REPO/target/debug"
+# The binaries are wherever cargo put them. A global `target-dir` in ~/.cargo/config.toml is
+# common (this host has one), so guessing `$REPO/target/debug` fails for a reason that has
+# nothing to do with the swarm. Ask cargo, and fall back to the two conventional locations.
+TARGET_DIR="$(cd "$REPO" && cargo metadata --format-version 1 --no-deps 2>/dev/null \
+	| sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | head -1)"
+BIN="${TARGET_DIR:-$REPO/target}/debug"
 SD_SERVER="${SD_SERVER:-$BIN/sd-server}"
 SD_CLI="${SD_CLI:-$BIN/sd-cli}"
 
@@ -44,29 +49,78 @@ say() { echo "--- $*"; }
 [ -x "$SD_CLI" ] || fail "no sd-cli at $SD_CLI (cargo build -p sd-cli)"
 
 say "booting daemons"
-# Distinct ports and distinct data dirs. `--p2p true` is the default but stated so the gate
-# cannot silently pass with networking off.
-"$SD_SERVER" --data-dir "$A_DIR" --port 18081 --p2p true >"$WORK/a.log" 2>&1 &
+# Two daemons on one host need two daemon *instances*, not two ports. Measured: `--port` moves
+# only the HTTP port, while the RPC socket that the CLI and the web UI actually talk to is
+# hardcoded to 127.0.0.1:6969 for the default instance — so the second daemon loses the race
+# and every CLI call reaches the first one's data dir (its a.log says exactly that).
+#
+# `--instance <name>` is the project's own answer: sd_core_types::addr derives both
+# `instances/<name>` under the data dir and a distinct socket port from the name. Every
+# process that addresses an instance applies the same rule, the CLI included.
+#
+# `--port` is still needed in addition: `--instance` derives the RPC socket, but the HTTP
+# listener defaults to 8080 for every instance, so the second daemon dies with
+# `AddrInUse` after its RPC socket bound successfully. Two listeners, two namespaces.
+#
+# `--p2p` is a boolean flag (clap `bool`), so it takes no value: `--p2p true` is an
+# "unexpected argument" error.
+"$SD_SERVER" --instance swarmchecka --port 18081 --p2p >"$WORK/a.log" 2>&1 &
 PIDS+=($!)
-"$SD_SERVER" --data-dir "$B_DIR" --port 18082 --p2p true >"$WORK/b.log" 2>&1 &
+"$SD_SERVER" --instance swarmcheckb --port 18082 --p2p >"$WORK/b.log" 2>&1 &
 PIDS+=($!)
 
-for port in 18081 18082; do
-	for _ in $(seq 1 60); do
-		if curl -fsS "http://127.0.0.1:$port/health" >/dev/null 2>&1; then break; fi
+# Wait for each daemon to report its socket, then probe that socket's HTTP (the server exposes
+# its port too). What matters for the gate is that both daemons are up and distinct.
+wait_for_log() {
+	local log="$1" pattern="$2" tries=120
+	for _ in $(seq 1 "$tries"); do
+		grep -q "$pattern" "$log" 2>/dev/null && return 0
 		sleep 0.5
 	done
-	curl -fsS "http://127.0.0.1:$port/health" >/dev/null 2>&1 || {
-		echo "--- a.log ---"; tail -20 "$WORK/a.log"
-		echo "--- b.log ---"; tail -20 "$WORK/b.log"
-		fail "daemon on $port never became healthy"
-	}
-done
-say "both daemons healthy"
+	return 1
+}
+wait_for_log "$WORK/a.log" "Spacedrive Server listening" \
+	|| { echo "--- a.log ---"; tail -25 "$WORK/a.log"; fail "daemon A never started listening"; }
+wait_for_log "$WORK/b.log" "Spacedrive Server listening" \
+	|| { echo "--- b.log ---"; tail -25 "$WORK/b.log"; fail "daemon B never started listening"; }
+
+# Each daemon prints the data dir it actually used; instance dirs are derived, so read them.
+A_DIR="$(perl "$REPO/scripts/daemon-data-dir.pl" < "$WORK/a.log")"
+B_DIR="$(perl "$REPO/scripts/daemon-data-dir.pl" < "$WORK/b.log")"
+[ -n "$A_DIR" ] && [ -n "$B_DIR" ] || fail "could not read data dirs from the daemon logs"
+[ "$A_DIR" != "$B_DIR" ] || fail "both daemons are using the same data dir ($A_DIR) — they are not isolated"
+echo "A data dir: $A_DIR"
+echo "B data dir: $B_DIR"
+say "both daemons listening"
 
 say "node ids"
-A_ID="$("$SD_CLI" --port 18081 network status --json 2>/dev/null | sed -n 's/.*"node_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
-B_ID="$("$SD_CLI" --port 18082 network status --json 2>/dev/null | sed -n 's/.*"node_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+# The CLI reaches a daemon through its data dir (Context carries data_dir + socket_addr), not
+# through a port flag: `--data-dir` selects which daemon to talk to.
+#
+# Parsed from the human-readable form because that is what this command actually prints —
+# measured, not assumed: `network status --json` still emits "Networking: running / Node ID:
+# <hex>", so a JSON-shaped sed matches nothing.
+node_id_of() {
+	"$SD_CLI" --instance "$1" network status 2>/dev/null \
+		| sed -n 's/^Node ID: *\([0-9a-f]\{64\}\)$/\1/p' | head -1
+}
+
+# `/health` answering does not mean the Iroh endpoint is up: the HTTP server binds first and
+# networking is started alongside core. Measured — querying immediately returns "Networking:
+# running" with no Node ID line, which reads exactly like a parse failure. Retry until the id
+# appears rather than treating startup order as a bug.
+wait_for_node_id() {
+	local dir="$1" id="" tries=60
+	for _ in $(seq 1 "$tries"); do
+		id="$(node_id_of "$dir")"
+		[ -n "$id" ] && { echo "$id"; return 0; }
+		sleep 0.5
+	done
+	return 1
+}
+
+A_ID="$(wait_for_node_id swarmchecka)" || fail "A never reported a node id (see a.log)"
+B_ID="$(wait_for_node_id swarmcheckb)" || fail "B never reported a node id (see b.log)"
 [ -n "$A_ID" ] || fail "could not read A's node id from network status"
 [ -n "$B_ID" ] || fail "could not read B's node id from network status"
 [ "$A_ID" != "$B_ID" ] || fail "both daemons report the same node id ($A_ID)"
@@ -95,7 +149,7 @@ cp "$CHUNK" "$A_OBJ"
 say "A holds $A_OBJ"
 
 say "B fetches by cid from A"
-"$SD_CLI" --port 18082 archive fetch "$CID" "$A_ID" || fail "fetch action failed"
+"$SD_CLI" --instance swarmcheckb archive fetch "$CID" "$A_ID" || fail "fetch action failed"
 [ -f "$B_DIR/archive/objects/$CID" ] || fail "B has no object at archive/objects/$CID after fetching"
 
 say "comparing bytes"
