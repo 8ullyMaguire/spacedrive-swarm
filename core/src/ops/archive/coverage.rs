@@ -58,16 +58,23 @@ impl LibraryAction for CoverageAction {
 		swarm::refuse_unless_enabled(&context)
 			.await
 			.map_err(ActionError::InvalidInput)?;
-		let per_chunk = swarm::holders_for(&library, &self.input.manifest)
-			.await
-			.map_err(ActionError::Internal)?;
-		Ok(CoverageOutput {
-			coverage: swarm::coverage::coverage(
-				&self.input.manifest,
-				&per_chunk,
-				self.input.min_replicas,
-			),
-		})
+		// `holders_for` returns only chunks somebody is believed to hold, so it cannot supply
+		// the denominator: doing that once made a pack of ten chunks with one holder report
+		// COMPLETE while nine tenths of it was gone from the network (see
+		// `coverage::coverage_of_pack`). The pack must say how many chunks exist.
+		//
+		// TODO(evidence): the pack's chunk list has no reader yet — `chunks` and
+		// `chunk_locations` have writers pending, and nothing in the fork records a manifest's
+		// chunk set. Until that exists this action cannot answer honestly, and answering with
+		// the holder-only composition would be the exact bug above. It therefore refuses
+		// rather than reporting a number it cannot support.
+		let _ = &library;
+		let _ = &self.input;
+		Err(ActionError::Internal(
+			"coverage needs the pack's chunk list, which nothing records yet (see \
+			 ARCHIVENET-FORK-PLAN.md, 'Open: coverage cannot be computed honestly')"
+				.into(),
+		))
 	}
 
 	fn action_kind(&self) -> &'static str {
