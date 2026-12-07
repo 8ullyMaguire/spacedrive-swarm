@@ -1,6 +1,8 @@
 use clap::Args;
 
-use sd_core::ops::archive::{CoverageInput, FetchInput, PackInput};
+use sd_core::ops::archive::{
+	AddInput, CoverageInput, EndangeredInput, FetchInput, HoldersInput, PackInput,
+};
 
 #[derive(Args, Debug)]
 pub struct CoverageArgs {
@@ -60,6 +62,63 @@ impl From<PackArgs> for PackInput {
 		Self {
 			manifest: args.manifest,
 			cids: args.cids,
+		}
+	}
+}
+
+#[derive(Args, Debug)]
+pub struct AddArgs {
+	/// The file to chunk into the archive
+	pub path: String,
+
+	/// Record it as this pack. Defaults to the file's own content hash, so re-adding the same
+	/// file lands in the same pack.
+	#[arg(long)]
+	pub manifest: Option<String>,
+}
+
+impl From<AddArgs> for AddInput {
+	fn from(args: AddArgs) -> Self {
+		Self {
+			path: args.path,
+			manifest: args.manifest,
+		}
+	}
+}
+
+#[derive(Args, Debug)]
+pub struct EndangeredArgs {
+	/// The pack's manifest id
+	pub manifest: String,
+
+	/// Override the configured floor (swarm.endangered_floor)
+	#[arg(long)]
+	pub floor: Option<u32>,
+}
+
+impl From<EndangeredArgs> for EndangeredInput {
+	fn from(args: EndangeredArgs) -> Self {
+		Self {
+			manifest: args.manifest,
+			floor: args.floor,
+		}
+	}
+}
+
+#[derive(Args, Debug)]
+pub struct HoldersArgs {
+	/// The pack to ask about
+	pub manifest: String,
+
+	/// The peer's node id
+	pub node_id: String,
+}
+
+impl From<HoldersArgs> for HoldersInput {
+	fn from(args: HoldersArgs) -> Self {
+		Self {
+			manifest: args.manifest,
+			node_id: args.node_id,
 		}
 	}
 }

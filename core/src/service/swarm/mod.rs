@@ -49,6 +49,22 @@ pub async fn enabled(context: &CoreContext) -> bool {
 	.unwrap_or(true)
 }
 
+/// The configured endangerment floor: a chunk with fewer observed holders is at risk.
+///
+/// This is the reader `swarm.endangered_floor` never had. Kept beside `enabled` so both config
+/// reads are in one place and a reader can see, in two functions, everything the swarm's config
+/// actually controls.
+pub async fn endangered_floor(context: &CoreContext) -> u32 {
+	let data_dir = context.data_dir.clone();
+	tokio::task::spawn_blocking(move || {
+		crate::config::AppConfig::load_from(&data_dir)
+			.map(|config| config.swarm.endangered_floor)
+			.unwrap_or(2)
+	})
+	.await
+	.unwrap_or(2)
+}
+
 /// Refuses when the swarm is off, naming the key.
 ///
 /// Every swarm action calls this before touching a table, so `swarm.enabled = false` produces
@@ -102,42 +118,3 @@ pub async fn holders_by_cid(
 		.collect())
 }
 
-/// The observed holders of each chunk in a manifest, one entry per chunk.
-///
-/// Answers from `chunk_locations` rather than the disk: a peer asking "what do you hold for
-/// pack X" must get an answer that does not scan a million files. Only `observed` evidence is
-/// returned — an announcement is worth a fetch attempt and worth nothing as a number, because
-/// a peer that claims everything is a free rider.
-///
-/// The result has one entry per chunk that at least one device is believed to hold. A chunk
-/// nobody is believed to hold simply does not appear, and the caller counts it as unsafe,
-/// which is what it is.
-pub async fn holders_for(library: &Library, manifest: &str) -> Result<Vec<Vec<String>>, String> {
-	use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-
-	let rows = crate::infra::db::entities::chunk_location::Entity::find()
-		.filter(crate::infra::db::entities::chunk_location::Column::Manifest.eq(manifest))
-		.filter(
-			crate::infra::db::entities::chunk_location::Column::Evidence
-				.eq(crate::domain::swarm::Evidence::Observed.as_str()),
-		)
-		.all(library.db().conn())
-		.await
-		.map_err(|e| format!("reading chunk locations for {manifest}: {e}"))?;
-
-	// Group by cid, keeping device ids distinct. The unique index already prevents a duplicate
-	// (cid, device) row, so the dedupe here guards against a future second writer rather than
-	// against today's schema — cheap, and the number it protects is the one that decides
-	// whether a pack looks safe.
-	let mut by_cid: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-	for row in rows {
-		by_cid
-			.entry(row.cid)
-			.or_default()
-			.insert(row.holder.clone());
-	}
-	Ok(by_cid
-		.into_values()
-		.map(|devices| devices.into_iter().collect())
-		.collect())
-}

@@ -86,6 +86,31 @@ pub mod client {
 		TooLarge { announced: u64 },
 	}
 
+	/// Ask one peer which chunks of a pack it holds.
+	///
+	/// A claim, and treated as one: the caller records it as `Announced`, which coverage does
+	/// not count. Nothing here trusts the answer further than "worth a fetch attempt".
+	pub async fn ask_hold(
+		send: &mut (impl AsyncWriteExt + Unpin),
+		recv: &mut (impl AsyncReadExt + Unpin),
+		manifest: &str,
+	) -> Result<Vec<String>, FetchError> {
+		write_frame(
+			send,
+			&SwarmRequest::Hold {
+				manifest: manifest.to_string(),
+			},
+		)
+		.await?;
+		match read_frame::<SwarmResponse>(recv).await? {
+			SwarmResponse::Hold { chunks } => Ok(chunks),
+			SwarmResponse::Missing => Ok(Vec::new()),
+			SwarmResponse::Chunk { .. } => Err(FetchError::Frame(anyhow::anyhow!(
+				"peer answered a chunk to a hold request"
+			))),
+		}
+	}
+
 	/// Ask one peer for one chunk and write it into our own CAS.
 	///
 	/// The write goes to `store` — this node's content-addressed directory — and nowhere
@@ -142,13 +167,57 @@ pub mod client {
 }
 
 /// Serves chunks out of this node's content-addressed store.
+///
+/// The store answers `Chunk`; `libraries` answers `Hold`. They are separate abilities and the
+/// handler is useful without either: a node with no open library still serves bytes by content,
+/// which is the whole point of addressing by content. `libraries` is `Option` for exactly that
+/// reason — this handler is constructed in tests and in a daemon that may have none.
 pub struct ChunkSwarmHandler {
 	store: Arc<ChunkStore>,
+	libraries: Option<Arc<crate::library::LibraryManager>>,
 }
 
 impl ChunkSwarmHandler {
 	pub fn new(store: Arc<ChunkStore>) -> Self {
-		Self { store }
+		Self {
+			store,
+			libraries: None,
+		}
+	}
+
+	/// The same handler, able to answer "what do you hold for pack X" from the index.
+	pub fn with_libraries(
+		store: Arc<ChunkStore>,
+		libraries: Arc<crate::library::LibraryManager>,
+	) -> Self {
+		Self {
+			store,
+			libraries: Some(libraries),
+		}
+	}
+}
+
+impl ChunkSwarmHandler {
+	/// The chunks of `manifest` this node's index says it holds.
+	///
+	/// Reads across every open library, because a pack is not scoped to one library in this
+	/// design — a chunk belongs to no pack, and several libraries may each record the same one.
+	/// Deduplicated, since the same cid appearing twice in an answer would look like two
+	/// different chunks to a peer that trusts the list.
+	async fn held_cids(
+		&self,
+		libraries: &Arc<crate::library::LibraryManager>,
+		manifest: &str,
+	) -> Vec<String> {
+		let mut seen = std::collections::BTreeSet::new();
+		for library in libraries.get_open_libraries().await {
+			// A library whose database is mid-migration, or which has never recorded a pack,
+			// simply contributes nothing. One bad library must not fail the whole answer.
+			if let Ok(cids) = crate::service::swarm::records::pack_cids(&library, manifest).await {
+				seen.extend(cids);
+			}
+		}
+		seen.into_iter().collect()
 	}
 }
 
@@ -198,18 +267,19 @@ impl ProtocolHandler for ChunkSwarmHandler {
 					}
 				}
 			}
-			// `Hold` needs the library database, which the handler does not hold. Answering an
-			// empty list is honest — "I have nothing indexed for that pack" — and never a
-			// wrong answer. Wiring it to the table is a separate change that needs the context,
-			// and an empty answer fails safe: the fetcher simply finds holders elsewhere.
-			SwarmRequest::Hold { .. } => {
-				let _ = write_frame(
-					&mut send,
-					&SwarmResponse::Hold {
-						chunks: Vec::new(),
-					},
-				)
-				.await;
+			// `Hold` answers from this node's index: which chunks of that pack it is recorded
+			// as holding. An unknown pack, or a node with no open library, answers an empty
+			// list — "I have nothing indexed for that" — which is honest and never wrong, and
+			// leaves the asker to try another peer.
+			//
+			// The answer is a claim, not proof, which is why the far side records it as
+			// `Announced` and only credits `Observed` after bytes arrive and hash correctly.
+			SwarmRequest::Hold { manifest } => {
+				let chunks = match &self.libraries {
+					Some(libraries) => self.held_cids(libraries, &manifest).await,
+					None => Vec::new(),
+				};
+				let _ = write_frame(&mut send, &SwarmResponse::Hold { chunks }).await;
 			}
 		}
 	}

@@ -16,7 +16,8 @@ use crate::context::Context;
 use crate::util::prelude::*;
 
 use sd_core::ops::archive::{
-	CoverageInput, CoverageOutput, FetchInput, FetchOutput, PackInput, PackOutput,
+	AddInput, AddOutput, CoverageInput, CoverageOutput, EndangeredInput, EndangeredOutput,
+	FetchInput, FetchOutput, HoldersInput, HoldersOutput, PackInput, PackOutput,
 };
 
 use self::args::*;
@@ -29,6 +30,12 @@ pub enum ArchiveCmd {
 	Fetch(FetchArgs),
 	/// Record which chunks a pack is supposed to contain
 	Pack(PackArgs),
+	/// Chunk a file into this node's archive, so a pack exists to share
+	Add(AddArgs),
+	/// List the chunks of a pack that are one failure from gone
+	Endangered(EndangeredArgs),
+	/// Ask a peer which chunks of a pack it holds
+	Holders(HoldersArgs),
 }
 
 pub async fn run(ctx: &Context, cmd: ArchiveCmd) -> Result<()> {
@@ -36,7 +43,62 @@ pub async fn run(ctx: &Context, cmd: ArchiveCmd) -> Result<()> {
 		ArchiveCmd::Coverage(args) => run_coverage(ctx, args).await,
 		ArchiveCmd::Fetch(args) => run_fetch(ctx, args).await,
 		ArchiveCmd::Pack(args) => run_pack(ctx, args).await,
+		ArchiveCmd::Add(args) => run_add(ctx, args).await,
+		ArchiveCmd::Endangered(args) => run_endangered(ctx, args).await,
+		ArchiveCmd::Holders(args) => run_holders(ctx, args).await,
 	}
+}
+
+async fn run_holders(ctx: &Context, args: HoldersArgs) -> Result<()> {
+	let input: HoldersInput = args.into();
+	let out: HoldersOutput = execute_action!(ctx, input);
+
+	print_output!(ctx, &out, |o: &HoldersOutput| {
+		println!(
+			"peer {} claims {} chunks of pack {}",
+			o.node_id,
+			o.chunks.len(),
+			o.manifest
+		);
+		for c in &o.chunks {
+			println!("  {c}");
+		}
+	});
+	Ok(())
+}
+
+async fn run_add(ctx: &Context, args: AddArgs) -> Result<()> {
+	let input: AddInput = args.into();
+	let out: AddOutput = execute_action!(ctx, input);
+
+	print_output!(ctx, &out, |o: &AddOutput| {
+		println!(
+			"pack {} : {} chunks from {} bytes ({} already held)",
+			o.manifest,
+			o.chunks.len(),
+			o.bytes,
+			o.already_held
+		);
+	});
+	Ok(())
+}
+
+async fn run_endangered(ctx: &Context, args: EndangeredArgs) -> Result<()> {
+	let input: EndangeredInput = args.into();
+	let out: EndangeredOutput = execute_action!(ctx, input);
+
+	print_output!(ctx, &out, |o: &EndangeredOutput| {
+		println!(
+			"{} of {} chunks below floor {}",
+			o.endangered.len(),
+			o.total_chunks,
+			o.floor
+		);
+		for c in &o.endangered {
+			println!("  {}  holders={}", c.cid, c.observed_holders);
+		}
+	});
+	Ok(())
 }
 
 async fn run_pack(ctx: &Context, args: PackArgs) -> Result<()> {

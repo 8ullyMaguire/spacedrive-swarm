@@ -129,38 +129,43 @@ echo "B=$B_ID"
 
 # The chunk A will hold. B's copy must hash to the same name.
 CHUNK="$WORK/chunk.bin"
-head -c 300000 /dev/urandom >"$CHUNK"
-# The cid MUST come from the project's own hasher (`sd_backup_format::object::name_of`),
-# not b3sum or a python module: those are second implementations of the naming rule, and a
-# gate that names a chunk differently from the store proves nothing.
-CID="$("$REPO/scripts/chunk-cid.sh" "$CHUNK")" || fail "chunk-cid.sh failed"
-[ ${#CID} -eq 64 ] || fail "cid should be 64 hex chars, got '${CID}'"
-echo "cid=$CID"
+# 3 MB of entropy: above CDC_MIN (256 KiB) so the chunker finds boundaries and the ingest
+# produces several chunks, which is what makes this a chunk-by-chunk transfer.
+head -c 3000000 /dev/urandom >"$CHUNK"
 
-say "A ingests the chunk into its CAS"
-# The swarm has no 'put from a local file' action yet — that is the ingest path, a separate
-# task. This script therefore writes the chunk straight into A's CAS layout, which is
-# <data>/archive/objects/<first 2 hex>/<cid>. Doing it by hand keeps this gate about the
-# *network* rather than about an ingest action that does not exist.
+# --- A6: ingest a real file through the action, not by hand ---------------------------
 #
-# The two-character shard directory is not decoration: `ChunkStore::path_of` splits the cid
-# and stores it under its own prefix, so a flat copy at <root>/<cid> is invisible to the
-# handler, which reports "peer does not hold <cid>" for a file sitting right there. That
-# mistake cost a run — the harness wrote a layout the store never reads.
-A_OBJ="$A_DIR/archive/objects/${CID:0:2}/$CID"
-mkdir -p "$(dirname "$A_OBJ")"
-cp "$CHUNK" "$A_OBJ"
-say "A holds $A_OBJ"
+# This used to `cp` a chunk into A's CAS layout. Now `archive.add` does the work: it cuts the
+# file with the project's own chunker (`sd_backup_format::chunk::cut`), writes every chunk
+# through `ChunkStore::put`, records each in the `chunks` table, and records the pack. A gate
+# that bypasses the ingest path proves a transport, not a product.
+#
+# The file is sized above CDC_MIN (256 KiB) so it spans more than one chunk, which is the
+# milestone's wording: a pack pulled **chunk-by-chunk**, not one hand-placed chunk.
+PACK="gate-pack"
+say "A ingests the file (archive add)"
+ADD_JSON="$("$SD_CLI" --instance swarmchecka --format json archive add "$CHUNK" --manifest "$PACK" 2>&1)" \
+	|| { echo "$ADD_JSON"; fail "archive add failed"; }
+ADD_CHUNKS="$(printf '%s' "$ADD_JSON" | perl -ne 'print $1 if /"chunks":\s*\[(.*?)\]/s' | grep -o '[0-9a-f]\{64\}' | wc -l)"
+echo "ingested chunks: ${ADD_CHUNKS:-0}"
+[ "${ADD_CHUNKS:-0}" -gt 1 ] \
+	|| { echo "$ADD_JSON"; fail "a file above CDC_MIN must span more than one chunk, got ${ADD_CHUNKS:-0}"; }
 
-say "B fetches by cid from A"
-PACK="gate-pack-$CID"
+# The chunk this run fetches is the pack's first, read back from the index rather than guessed.
+CID="$(printf '%s' "$ADD_JSON" | grep -o '[0-9a-f]\{64\}' | head -1)"
+[ ${#CID} -eq 64 ] || { echo "$ADD_JSON"; fail "could not read a chunk cid back from the ingest"; }
+echo "fetching chunk $CID of pack $PACK"
+
+say "B fetches that chunk by cid from A"
 "$SD_CLI" --instance swarmcheckb archive fetch "$CID" "$A_ID" --manifest "$PACK" \
 	|| fail "fetch action failed"
-[ -f "$B_DIR/archive/objects/${CID:0:2}/$CID" ] || fail "B has no object at archive/objects/${CID:0:2}/$CID after fetching"
+B_OBJ="$B_DIR/archive/objects/${CID:0:2}/$CID"
+[ -f "$B_OBJ" ] || fail "B has no object at archive/objects/${CID:0:2}/$CID after fetching"
 
-say "comparing bytes"
-A_SUM="$(sha256sum "$CHUNK" | cut -d' ' -f1)"
-B_SUM="$(sha256sum "$B_DIR/archive/objects/${CID:0:2}/$CID" | cut -d' ' -f1)"
+say "comparing the fetched chunk against A's stored copy"
+A_OBJ="$A_DIR/archive/objects/${CID:0:2}/$CID"
+A_SUM="$(sha256sum "$A_OBJ" | cut -d' ' -f1)"
+B_SUM="$(sha256sum "$B_OBJ" | cut -d' ' -f1)"
 echo "A sha256=$A_SUM"
 echo "B sha256=$B_SUM"
 [ "$A_SUM" = "$B_SUM" ] || fail "bytes differ across the two nodes"
@@ -191,43 +196,83 @@ else
 	echo "SKIP A5-ev: no library db at $B_DIR/libraries or no sqlite3"
 fi
 
-# --- A4-net: coverage moves because of a real transfer -------------------------------
+# --- A4-net: coverage moves because of real transfers, and never lies -----------------
 #
-# The end of the loop, and the one thing none of the earlier gates could show. Publish a
-# 3-chunk pack on B (only one of its chunks is actually held by anybody), fetch that one from
-# A, and watch coverage go from 0 to 3333 basis points — one chunk of three safe.
+# The end of the loop. A ingested a multi-chunk pack; B has fetched exactly one of its chunks.
+# So coverage on B must be a fraction of the pack — proof that the denominator comes from the
+# pack and not from the evidence table, which is what made a dead pack read 10000.
 #
-# 0 is the expected starting state and it must be 0, not 10000: that was the bug.
-say "A4-net: publishing a 3-chunk pack and moving its coverage with one fetch"
-COV_PACK="cov-pack-$CID"
-OTHER1="$(printf 'a%.0s' {1..64})"
-OTHER2="$(printf 'b%.0s' {1..64})"
-# Give the other two chunks well-formed but distinct cids. They are never fetched, so they are
-# "supposed to exist and nobody holds them" — exactly the case the old denominator dropped.
-"$SD_CLI" --instance swarmcheckb archive pack "$COV_PACK" --cid "$CID" --cid "$OTHER1" --cid "$OTHER2" \
-	|| fail "archive pack failed"
-# --min-replicas 1 is stated explicitly: the policy is part of the question, and the default
-# of 2 would make one holder "unsafe" and the expected number 0, which is a different claim.
-COV0="$("$SD_CLI" --instance swarmcheckb --format json archive coverage "$COV_PACK" --min-replicas 1 2>/dev/null \
-	| perl -ne 'print $1 if /"coverage_bp":\s*(\d+)/' | head -1)"
-[ -n "$COV0" ] || { "$SD_CLI" --instance swarmcheckb archive coverage "$COV_PACK" --min-replicas 1; fail "coverage did not answer"; }
-echo "coverage before fetch: ${COV0} bp"
-[ "$COV0" = "0" ] || fail "a pack with no observed holders must be 0 bp, got $COV0 (the old bug read 10000)"
+# The claim is deliberately not a fixed number: the pack's chunk count comes from FastCDC and
+# varies with the data. What must hold is the shape: 0 < safe < total, and the bp value equal
+# to safe*10000/total.
+say "A4-net: coverage reflects the chunks B actually holds"
+COV_JSON="$("$SD_CLI" --instance swarmcheckb --format json archive coverage "$PACK" --min-replicas 1 2>/dev/null)"
+[ -n "$COV_JSON" ] || { "$SD_CLI" --instance swarmcheckb archive coverage "$PACK" --min-replicas 1; fail "coverage did not answer"; }
+TOTAL="$(printf '%s' "$COV_JSON" | perl -ne 'print $1 if /"total_chunks":\s*(\d+)/' | head -1)"
+SAFE="$(printf '%s' "$COV_JSON" | perl -ne 'print $1 if /"safe_chunks":\s*(\d+)/' | head -1)"
+BP="$(printf '%s' "$COV_JSON" | perl -ne 'print $1 if /"coverage_bp":\s*(\d+)/' | head -1)"
+echo "coverage: safe=$SAFE / total=$TOTAL = ${BP} bp"
+[ "$TOTAL" -gt 1 ] || fail "the pack must span more than one chunk, got total=$TOTAL"
+[ "$BP" != "10000" ] || fail "one fetched chunk of $TOTAL cannot be full coverage; got 10000 (the old bug)"
+[ "$BP" -gt 0 ] || fail "B holds a chunk, so coverage must be above zero, got $BP"
+EXPECT_BP=$(( SAFE * 10000 / TOTAL ))
+[ "$BP" = "$EXPECT_BP" ] || fail "coverage_bp $BP disagrees with safe*10000/total = $EXPECT_BP"
 
-"$SD_CLI" --instance swarmcheckb archive fetch "$CID" "$A_ID" --manifest "$COV_PACK" \
-	|| fail "fetch for coverage failed"
-COV1="$("$SD_CLI" --instance swarmcheckb --format json archive coverage "$COV_PACK" --min-replicas 1 2>/dev/null \
+# The policy half: the same holders are *not* enough at min-replicas=2. A number that ignored
+# the policy would satisfy the check above and fail this one.
+COV2="$("$SD_CLI" --instance swarmcheckb --format json archive coverage "$PACK" --min-replicas 2 2>/dev/null \
 	| perl -ne 'print $1 if /"coverage_bp":\s*(\d+)/' | head -1)"
-echo "coverage after fetch:  ${COV1} bp (expect 3333: one of three chunks safe at min-replicas=1)"
-[ "$COV1" = "3333" ] || fail "coverage should be 3333 bp after one of three chunks is held at min-replicas=1, got $COV1"
+echo "coverage at min-replicas=2: ${COV2} bp (one holder is not two, so this must be 0)"
+[ "$COV2" = "0" ] || fail "at min-replicas=2 a single holder must not count as safe, got $COV2"
+say "A4-net PASS: coverage $SAFE/$TOTAL chunks safe, and the policy changes the answer"
 
-# And at the default policy of 2 the same pack is still 0: one holder is not two. Both numbers
-# together are the proof that the policy drives the answer, not the holder count.
-COV2="$("$SD_CLI" --instance swarmcheckb --format json archive coverage "$COV_PACK" --min-replicas 2 2>/dev/null \
-	| perl -ne 'print $1 if /"coverage_bp":\s*(\d+)/' | head -1)"
-echo "coverage at min-replicas=2: ${COV2} bp (expect 0: one holder is not two)"
-[ "$COV2" = "0" ] || fail "at min-replicas=2 one holder must not count as safe, got $COV2"
-say "A4-net PASS: coverage moved 0 -> 3333 because of a real transfer"
+# --- A5-dedup: re-adding the same file finds the chunks already there ----------------
+#
+# `archive.add` is idempotent by content: the second run must report every chunk
+# `already_held`, and the pack's chunk count must not change. Dedup is the reason for
+# content addressing, so it is asserted rather than assumed.
+say "A5-dedup: re-adding the same file"
+ADD2="$("$SD_CLI" --instance swarmchecka --format json archive add "$CHUNK" --manifest "$PACK" 2>&1)" \
+	|| { echo "$ADD2"; fail "second archive add failed"; }
+HELD="$(printf '%s' "$ADD2" | perl -ne 'print $1 if /"already_held":\s*(\d+)/' | head -1)"
+TOTAL2="$(printf '%s' "$ADD2" | grep -o '[0-9a-f]\{64\}' | wc -l)"
+echo "already_held=$HELD of ${TOTAL2:-0}"
+[ "${HELD:-0}" -gt 0 ] || { echo "$ADD2"; fail "re-adding an identical file must find its chunks already held"; }
+[ "${HELD:-0}" = "${TOTAL2:-0}" ] || fail "every chunk should already be held, got $HELD of $TOTAL2"
+say "A5-dedup PASS: $HELD/$TOTAL2 chunks were already in the CAS"
+
+# --- A6-hol: a peer answers what it holds for a pack --------------------------------
+#
+# The `Hold` request used to answer an empty list by design ("needs the library database,
+# which the handler does not hold"). It now reads the index, so B can ask A what A has.
+say "A6-hol: asking A what it holds for the pack"
+HOLD_JSON="$("$SD_CLI" --instance swarmcheckb --format json archive holders "$PACK" "$A_ID" 2>&1)" \
+	|| { echo "$HOLD_JSON"; fail "archive holders failed"; }
+CLAIMED="$(printf '%s' "$HOLD_JSON" | grep -o '[0-9a-f]\{64\}' | grep -v "^$A_ID$" | wc -l)"
+echo "A claims ${CLAIMED:-0} chunks of $PACK"
+[ "${CLAIMED:-0}" -ge 2 ] || { echo "$HOLD_JSON"; fail "A should claim the chunks it ingested, got ${CLAIMED:-0}"; }
+say "A6-hol PASS: A announced ${CLAIMED} chunks from its index"
+
+# Announcement must not become evidence: coverage counts Observed only, so B's coverage of
+# the pack must be unchanged by asking. This is the free-rider guard, asserted live.
+COV_AFTER_ASK="$("$SD_CLI" --instance swarmcheckb --format json archive coverage "$PACK" --min-replicas 1 2>/dev/null \
+	| perl -ne 'print $1 if /"safe_chunks":\s*(\d+)/' | head -1)"
+echo "safe_chunks after asking (an announcement is not evidence): ${COV_AFTER_ASK:-?}"
+[ "${COV_AFTER_ASK:-0}" = "$SAFE" ] \
+	|| fail "asking a peer must not change coverage: was $SAFE, now ${COV_AFTER_ASK:-?}"
+
+# --- A7-end: endangerment names the chunks, and the config floor is its default ------
+say "A7-end: the endangered list"
+END_JSON="$("$SD_CLI" --instance swarmcheckb --format json archive endangered "$PACK" 2>&1)" \
+	|| { echo "$END_JSON"; fail "archive endangered failed"; }
+FLOOR="$(printf '%s' "$END_JSON" | perl -ne 'print $1 if /"floor":\s*(\d+)/' | head -1)"
+ENDN="$(printf '%s' "$END_JSON" | perl -ne 'print $1 if /"endangered":\s*\[(.*?)\]/s' | grep -o '"cid"' | wc -l)"
+echo "endangered=$ENDN at floor=$FLOOR (configured default)"
+# The floor must come from config (2 by default), not from a hardcoded value in the action.
+[ "$FLOOR" = "2" ] || fail "the default floor should be the configured 2, got $FLOOR"
+# B holds one chunk, so at floor 2 nearly everything is endangered — but not zero.
+[ "${ENDN:-0}" -ge 1 ] || { echo "$END_JSON"; fail "at floor 2 a single holder everywhere is impossible; expected endangered chunks"; }
+say "A7-end PASS: $ENDN chunks below floor $FLOOR"
 
 say "A3-net: corrupting A's copy and asking again"
 printf 'corruption' >>"$A_OBJ"

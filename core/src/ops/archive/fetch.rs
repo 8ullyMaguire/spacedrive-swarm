@@ -117,6 +117,21 @@ impl LibraryAction for FetchAction {
 
 		let _ = send.finish();
 
+		// Record what this node now holds. Separate from crediting the peer: this row is about
+		// us, that one is about them, and a node can hold a chunk it fetched from nobody
+		// (an ingest) or credit a peer for a chunk it already had.
+		let store = swarm::store_for(&context);
+		let name = sd_backup_format::ids::ObjectName::parse(&self.input.cid)
+			.map_err(|_| ActionError::InvalidInput("bad cid".into()))?;
+		swarm::records::record_held_chunk(
+			&library,
+			&self.input.cid,
+			written as u64,
+			&store.locate(&name).to_string_lossy(),
+		)
+		.await
+		.map_err(ActionError::Internal)?;
+
 		// Credit the peer, now that the bytes have been verified against the cid.
 		//
 		// This is the strongest evidence the system has, and worth stating precisely: the peer

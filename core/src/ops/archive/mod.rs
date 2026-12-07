@@ -27,10 +27,16 @@
 //! for chunk coverage wants here. Written down so the next session does not spend the hour I
 //! just spent.
 
+pub mod add;
 pub mod coverage;
+pub mod endangered;
 pub mod fetch;
+pub mod holders;
 pub mod pack;
 
+pub use add::{AddAction, AddInput, AddOutput};
 pub use coverage::{CoverageAction, CoverageInput, CoverageOutput};
+pub use endangered::{EndangeredAction, EndangeredInput, EndangeredOutput};
+pub use holders::{HoldersAction, HoldersInput, HoldersOutput};
 pub use fetch::{FetchAction, FetchInput, FetchOutput};
 pub use pack::{PackAction, PackInput, PackOutput};

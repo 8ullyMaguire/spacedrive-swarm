@@ -50,7 +50,11 @@ impl ChunkStore {
 
 	/// Writes a chunk, verifying first. A chunk whose bytes do not hash to `cid` is refused
 	/// and never reaches the disk: this is the check that makes a lying peer cost nothing.
-	pub async fn put(&self, cid: &ObjectName, bytes: &[u8]) -> Result<(), StoreError> {
+	///
+	/// Returns the path the chunk landed at, so the caller can record it in `chunks.local_path`
+	/// without a second `locate` call. The store still owns the layout — callers record what
+	/// they were told, they do not compute it.
+	pub async fn put(&self, cid: &ObjectName, bytes: &[u8]) -> Result<PathBuf, StoreError> {
 		check_name(cid, bytes).map_err(|_| StoreError::Mismatch {
 			expected: cid.to_string(),
 		})?;
@@ -63,7 +67,7 @@ impl ChunkStore {
 		let tmp = path.with_extension("part");
 		tokio::fs::write(&tmp, bytes).await?;
 		tokio::fs::rename(&tmp, &path).await?;
-		Ok(())
+		Ok(path)
 	}
 
 	pub async fn get(&self, cid: &ObjectName) -> Result<Vec<u8>, StoreError> {

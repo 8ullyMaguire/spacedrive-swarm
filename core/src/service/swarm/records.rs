@@ -69,6 +69,132 @@ pub async fn record_pack_chunks(
 	Ok(cids.len())
 }
 
+/// Records that `holder` claims to hold `cid` for `manifest`.
+///
+/// `Announced`, not `Observed`: a peer said so and showed nothing. Coverage filters these out
+/// on purpose, so an announcement buys a fetch attempt and no credit. Re-announcing does not
+/// overwrite `Observed` evidence downwards — an observation is stronger than a claim, and a
+/// later claim must not weaken a row that was earned by bytes arriving.
+pub async fn record_announced_holder(
+	library: &Arc<Library>,
+	manifest: &str,
+	cid: &str,
+	holder: &str,
+) -> Result<(), String> {
+	use crate::infra::db::entities::chunk_location::{
+		ActiveModel as LocationModel, Column as LocationColumn, Entity as ChunkLocation,
+	};
+
+	sd_backup_format::ids::ObjectName::parse(cid)
+		.map_err(|_| format!("`{cid}` is not a chunk cid"))?;
+	if holder.len() != 64 || !holder.bytes().all(|b| b.is_ascii_hexdigit()) {
+		return Err(format!("`{holder}` is not a node id"));
+	}
+
+	ChunkLocation::insert(LocationModel {
+		id: sea_orm::NotSet,
+		cid: Set(cid.to_string()),
+		holder: Set(holder.to_string()),
+		manifest: Set(manifest.to_string()),
+		evidence: Set(Evidence::Announced.as_str().to_string()),
+		at: Set(chrono::Utc::now()),
+	})
+	.on_conflict(
+		OnConflict::columns([LocationColumn::Cid, LocationColumn::Holder])
+			// Only the timestamp moves: `evidence` is deliberately left alone so an
+			// announcement can never demote an observation.
+			.update_column(LocationColumn::At)
+			.to_owned(),
+	)
+	.exec(library.db().conn())
+	.await
+	.map_err(|e| format!("recording announced holder of {cid}: {e}"))?;
+	Ok(())
+}
+
+/// Records that this node holds `cid`, at `local_path`, of `size` bytes.
+///
+/// Written by every path that lands bytes in the CAS — an ingest, a fetch — so the `chunks`
+/// table is the answer to "what do I hold" without scanning the disk. Upserted on the cid
+/// because holding the same chunk twice is the same fact.
+///
+/// `last_verified` is set here because the caller has just hashed the bytes: `put` and
+/// `fetch_chunk` both verify before writing, so at this moment the row is as true as it ever
+/// gets. A later sweep re-verifies and moves this forward; nothing here guesses.
+pub async fn record_held_chunk(
+	library: &Arc<Library>,
+	cid: &str,
+	size: u64,
+	local_path: &str,
+) -> Result<(), String> {
+	use crate::infra::db::entities::swarm_chunk::{
+		ActiveModel as ChunkModel, Column as ChunkColumn, Entity as ChunkEntity,
+	};
+
+	sd_backup_format::ids::ObjectName::parse(cid)
+		.map_err(|_| format!("`{cid}` is not a chunk cid"))?;
+
+	let now = chrono::Utc::now();
+	ChunkEntity::insert(ChunkModel {
+		id: sea_orm::NotSet,
+		cid: Set(cid.to_string()),
+		size: Set(size as i64),
+		local_path: Set(Some(local_path.to_string())),
+		first_seen: Set(now),
+		last_verified: Set(Some(now)),
+	})
+	.on_conflict(
+		OnConflict::column(ChunkColumn::Cid)
+			.update_columns([
+				ChunkColumn::Size,
+				ChunkColumn::LocalPath,
+				ChunkColumn::LastVerified,
+			])
+			.to_owned(),
+	)
+	.exec(library.db().conn())
+	.await
+	.map_err(|e| format!("recording held chunk {cid}: {e}"))?;
+
+	Ok(())
+}
+
+/// How many chunks this node's table says it holds.
+///
+/// The cheap answer to "what do I hold", and the one that does not touch the disk. A chunk
+/// whose file has since rotted is still counted here until a sweep re-verifies it, which is
+/// why this is a count of *belief* — `store.get` is the check of fact.
+pub async fn held_chunk_count(library: &Arc<Library>) -> Result<u64, String> {
+	use crate::infra::db::entities::swarm_chunk::Entity as ChunkEntity;
+	use sea_orm::PaginatorTrait;
+
+	ChunkEntity::find()
+		.count(library.db().conn())
+		.await
+		.map_err(|e| format!("counting held chunks: {e}"))
+}
+
+/// Every chunk cid this pack records, with how many observed holders each has.
+///
+/// The endangerment input: a chunk with fewer than the floor is one failure from gone. Returns
+/// pack order, and a chunk nobody holds appears with an empty holder list rather than being
+/// dropped — that is the whole reason it takes the pack's list from `pack_chunks` instead of
+/// the holder table.
+pub async fn held_counts_for_pack(
+	library: &Arc<Library>,
+	manifest: &str,
+) -> Result<Vec<(String, usize)>, String> {
+	let cids = pack_cids(library, manifest).await?;
+	let observed = crate::service::swarm::holders_by_cid(library, manifest).await?;
+	Ok(cids
+		.into_iter()
+		.map(|cid| {
+			let n = observed.get(&cid).map(|v| v.len()).unwrap_or(0);
+			(cid, n)
+		})
+		.collect())
+}
+
 /// The cids a pack is supposed to contain, in pack order.
 ///
 /// This is the denominator coverage must use. An unknown manifest yields an empty vec, which
