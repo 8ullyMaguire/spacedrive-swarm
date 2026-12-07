@@ -18,6 +18,7 @@
 //! - `records` — the two tables: what this node holds, and who is believed to hold what.
 
 pub mod coverage;
+pub mod records;
 pub mod store;
 #[cfg(test)]
 mod wiring;
@@ -63,6 +64,42 @@ pub async fn refuse_unless_enabled(context: &CoreContext) -> Result<(), String> 
 /// The store for this node, at the canonical path under its data directory.
 pub fn store_for(context: &CoreContext) -> Arc<ChunkStore> {
 	Arc::new(ChunkStore::new(store::store_root(&context.data_dir)))
+}
+
+/// The observed holders of each chunk in a manifest, keyed by cid.
+///
+/// Same query and same `Observed`-only rule as [`holders_for`], in the shape
+/// `coverage::coverage_of_pack` takes. It returns only cids somebody is believed to hold,
+/// which is correct for a *map* — the pack supplies the key set, and a cid absent from the map
+/// has no holders. That is the opposite of using its length as a denominator, which is the bug
+/// recorded in `coverage_of_pack`.
+pub async fn holders_by_cid(
+	library: &Library,
+	manifest: &str,
+) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
+	use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+	let rows = crate::infra::db::entities::chunk_location::Entity::find()
+		.filter(crate::infra::db::entities::chunk_location::Column::Manifest.eq(manifest))
+		.filter(
+			crate::infra::db::entities::chunk_location::Column::Evidence
+				.eq(crate::domain::swarm::Evidence::Observed.as_str()),
+		)
+		.all(library.db().conn())
+		.await
+		.map_err(|e| format!("reading chunk locations for {manifest}: {e}"))?;
+
+	let mut by_cid: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+	for row in rows {
+		by_cid
+			.entry(row.cid)
+			.or_default()
+			.insert(row.device_id.to_string());
+	}
+	Ok(by_cid
+		.into_iter()
+		.map(|(cid, devices)| (cid, devices.into_iter().collect()))
+		.collect())
 }
 
 /// The observed holders of each chunk in a manifest, one entry per chunk.

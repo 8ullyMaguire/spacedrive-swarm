@@ -28,6 +28,11 @@ pub struct FetchArgs {
 
 	/// The peer's node id
 	pub node_id: String,
+
+	/// The pack this chunk is being fetched for. Required: a verified fetch records
+	/// who served the chunk, and evidence is recorded against a pack.
+	#[arg(long)]
+	pub manifest: String,
 }
 
 impl From<FetchArgs> for FetchInput {
@@ -35,6 +40,7 @@ impl From<FetchArgs> for FetchInput {
 		Self {
 			cid: args.cid,
 			node_id: args.node_id,
+			manifest: args.manifest,
 		}
 	}
 }

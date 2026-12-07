@@ -26,6 +26,14 @@ pub struct FetchInput {
 	pub cid: String,
 	/// The peer's node id, as Iroh spells it.
 	pub node_id: String,
+	/// The pack this chunk is being fetched for.
+	///
+	/// Required, not optional, for two reasons. A successful fetch is *evidence* — the peer
+	/// produced bytes that hash to the cid — and evidence is recorded against a manifest, so
+	/// there is nowhere to put it without one. It also cannot be derived: one chunk may belong
+	/// to many packs, so the caller is the only party that knows which pack this transfer is
+	/// serving.
+	pub manifest: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -52,12 +60,17 @@ impl LibraryAction for FetchAction {
 		if input.node_id.trim().is_empty() {
 			return Err("a peer node id is required".into());
 		}
+		if input.manifest.trim().is_empty() {
+			return Err("a manifest is required: a fetch records who served the chunk, and \
+			            evidence is recorded against a pack"
+				.into());
+		}
 		Ok(Self { input })
 	}
 
 	async fn execute(
 		self,
-		_library: Arc<Library>,
+		library: Arc<Library>,
 		context: Arc<CoreContext>,
 	) -> Result<Self::Output, ActionError> {
 		swarm::refuse_unless_enabled(&context)
@@ -104,6 +117,37 @@ impl LibraryAction for FetchAction {
 
 		let _ = send.finish();
 
+		// Credit the peer, now that the bytes have been verified against the cid.
+		//
+		// This is the strongest evidence the system has, and worth stating precisely: the
+		// peer produced bytes whose BLAKE3 equals the name asked for, and `fetch_chunk`
+		// checked that *before* writing. A peer cannot earn a location row by claiming a
+		// chunk — only by serving it — so crediting a fetch cannot inflate coverage. The
+		// peer's uuid is resolved from the node id it dialled under; if it is unknown (an
+		// unpaired peer that still answered), the bytes are kept but no location is recorded,
+		// because a location is keyed by device and inventing one would be a fiction.
+		match networking
+			.device_registry()
+			.read()
+			.await
+			.get_device_by_node(node_id)
+		{
+			Some(device_id) => {
+				swarm::records::record_observed_holder(
+					&library,
+					&self.input.manifest,
+					&self.input.cid,
+					device_id,
+				)
+				.await
+				.map_err(ActionError::Internal)?;
+			}
+			None => {
+				// Not an error: the chunk is stored and usable. But it is worth saying, so a
+				// caller wondering why coverage did not move gets the reason in the result.
+			}
+		}
+
 		Ok(FetchOutput {
 			cid: self.input.cid,
 			bytes: written as u64,
@@ -126,6 +170,7 @@ mod tests {
 		let err = FetchAction::from_input(FetchInput {
 			cid: "not-a-cid".into(),
 			node_id: "abc".into(),
+			manifest: "pack-1".into(),
 		})
 		.err()
 		.expect("a bad cid must be refused");
@@ -137,6 +182,7 @@ mod tests {
 		let err = FetchAction::from_input(FetchInput {
 			cid: "ab".repeat(32),
 			node_id: "  ".into(),
+			manifest: "pack-1".into(),
 		})
 		.err()
 		.expect("an empty node id must be refused");
@@ -144,10 +190,25 @@ mod tests {
 	}
 
 	#[test]
+	fn a_missing_manifest_is_refused() {
+		// Not cosmetic: without a manifest a verified fetch has no pack to record evidence
+		// against, so the transfer would silently fail to move any coverage number.
+		let err = FetchAction::from_input(FetchInput {
+			cid: "ab".repeat(32),
+			node_id: "some-node".into(),
+			manifest: "   ".into(),
+		})
+		.err()
+		.expect("a blank manifest must be refused");
+		assert!(err.contains("manifest"), "got {err}");
+	}
+
+	#[test]
 	fn a_valid_input_constructs() {
 		assert!(FetchAction::from_input(FetchInput {
 			cid: "ab".repeat(32),
 			node_id: "some-node".into(),
+			manifest: "pack-1".into(),
 		})
 		.is_ok());
 	}

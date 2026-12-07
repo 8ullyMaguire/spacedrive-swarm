@@ -58,23 +58,34 @@ impl LibraryAction for CoverageAction {
 		swarm::refuse_unless_enabled(&context)
 			.await
 			.map_err(ActionError::InvalidInput)?;
-		// `holders_for` returns only chunks somebody is believed to hold, so it cannot supply
-		// the denominator: doing that once made a pack of ten chunks with one holder report
-		// COMPLETE while nine tenths of it was gone from the network (see
-		// `coverage::coverage_of_pack`). The pack must say how many chunks exist.
-		//
-		// TODO(evidence): the pack's chunk list has no reader yet — `chunks` and
-		// `chunk_locations` have writers pending, and nothing in the fork records a manifest's
-		// chunk set. Until that exists this action cannot answer honestly, and answering with
-		// the holder-only composition would be the exact bug above. It therefore refuses
-		// rather than reporting a number it cannot support.
-		let _ = &library;
-		let _ = &self.input;
-		Err(ActionError::Internal(
-			"coverage needs the pack's chunk list, which nothing records yet (see \
-			 ARCHIVENET-FORK-PLAN.md, 'Open: coverage cannot be computed honestly')"
-				.into(),
-		))
+		// The denominator comes from the pack, never from the evidence table. Using the
+		// evidence table is how this action once reported 10000 for a pack that was 90 % gone
+		// (measured 2026-12-07, see `coverage::coverage_of_pack`).
+		let expected = swarm::records::pack_cids(&library, &self.input.manifest)
+			.await
+			.map_err(ActionError::Internal)?;
+		if expected.is_empty() {
+			// "No rows" means both "empty pack" and "never recorded", and coverage calls an
+			// empty list vacuously complete. Answering 100 % for a pack we know nothing about
+			// is the failure this whole change exists to remove, so it is refused by name.
+			return Err(ActionError::InvalidInput(format!(
+				"pack {} has no recorded chunk list; nothing can be said about its coverage",
+				self.input.manifest
+			)));
+		}
+
+		let observed = swarm::holders_by_cid(&library, &self.input.manifest)
+			.await
+			.map_err(ActionError::Internal)?;
+
+		Ok(CoverageOutput {
+			coverage: swarm::coverage::coverage_of_pack(
+				&self.input.manifest,
+				&expected,
+				&observed,
+				self.input.min_replicas,
+			),
+		})
 	}
 
 	fn action_kind(&self) -> &'static str {
