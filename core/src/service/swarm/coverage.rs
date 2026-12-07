@@ -56,6 +56,54 @@ pub fn is_endangered(observed_holders: usize, floor: u32) -> bool {
 	observed_holders < floor as usize
 }
 
+/// Coverage over the pack's real chunk list, not over the chunks anyone happens to hold.
+///
+/// This exists because the obvious composition is wrong in the one direction that matters.
+/// `swarm::holders_for` returns **only** chunks at least one device is believed to hold, so
+/// passing its output to [`coverage`] treats `total_chunks` as "chunks somebody holds" and
+/// silently drops every chunk nobody holds. Measured consequence: a pack of ten chunks with
+/// one holder reports `coverage_bp == COMPLETE` while nine tenths of it is gone from the
+/// network. A metric that reads 100 % while the pack is dying is worse than no metric,
+/// because an operator acts on it.
+///
+/// So the denominator comes from the pack and only the numerator from the evidence table. A
+/// chunk the pack lists but nobody is believed to hold has zero holders, which is what it is.
+/// Evidence for a cid the pack does not list is ignored: the pack defines what is supposed to
+/// exist, and a stale row would otherwise inflate the number.
+pub fn coverage_of_pack(
+	manifest: &str,
+	expected_cids: &[String],
+	observed_holders: &std::collections::HashMap<String, Vec<String>>,
+	min_replicas: u64,
+) -> Coverage {
+	let total = expected_cids.len() as u64;
+	if total == 0 {
+		// Same rule as [`coverage`]: an empty pack is vacuously complete. Returning 0 would
+		// make "no files" read as "everything lost".
+		return Coverage {
+			manifest: manifest.to_string(),
+			total_chunks: 0,
+			safe_chunks: 0,
+			coverage_bp: COMPLETE,
+		};
+	}
+	let safe = expected_cids
+		.iter()
+		.filter(|cid| {
+			observed_holders
+				.get(cid.as_str())
+				.map(|holders| holders.len() as u64 >= min_replicas)
+				.unwrap_or(false)
+		})
+		.count() as u64;
+	Coverage {
+		manifest: manifest.to_string(),
+		total_chunks: total,
+		safe_chunks: safe,
+		coverage_bp: safe * COMPLETE / total,
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -106,6 +154,46 @@ mod tests {
 		let c = coverage("big", &per_chunk, 2);
 		assert_eq!(c.coverage_bp, 9_990);
 		assert_ne!(c.coverage_bp, COMPLETE);
+	}
+
+	#[test]
+	fn a_pack_whose_chunks_nobody_holds_is_empty_not_complete() {
+		// The regression this function exists for. `holders_for` omits chunks nobody holds,
+		// so composing it directly made the denominator "chunks somebody holds". Ten chunks,
+		// one holder: the old code returned COMPLETE for a pack that is 90 % gone.
+		let expected: Vec<String> = (0..10).map(|i| format!("cid-{i}")).collect();
+		let mut observed = std::collections::HashMap::new();
+		observed.insert("cid-0".to_string(), holders(2));
+
+		let c = coverage_of_pack("m", &expected, &observed, 2);
+		assert_eq!(c.total_chunks, 10, "the denominator must be the pack, not the table");
+		assert_eq!(c.safe_chunks, 1);
+		assert_eq!(c.coverage_bp, 1_000);
+		assert_ne!(c.coverage_bp, COMPLETE);
+	}
+
+	#[test]
+	fn a_fully_held_pack_is_still_complete_through_the_pack_path() {
+		// The other direction, so the fix cannot be "always report bad news".
+		let expected: Vec<String> = (0..3).map(|i| format!("cid-{i}")).collect();
+		let mut observed = std::collections::HashMap::new();
+		for cid in &expected {
+			observed.insert(cid.clone(), holders(2));
+		}
+		let c = coverage_of_pack("m", &expected, &observed, 2);
+		assert_eq!(c.coverage_bp, COMPLETE);
+		assert_eq!(c.safe_chunks, 3);
+	}
+
+	#[test]
+	fn evidence_for_a_chunk_the_pack_does_not_list_does_not_inflate() {
+		let expected = vec!["cid-0".to_string()];
+		let mut observed = std::collections::HashMap::new();
+		observed.insert("cid-0".to_string(), holders(2));
+		observed.insert("stale-cid".to_string(), holders(9));
+		let c = coverage_of_pack("m", &expected, &observed, 2);
+		assert_eq!(c.total_chunks, 1, "a stale row must not become a chunk");
+		assert_eq!(c.coverage_bp, COMPLETE);
 	}
 
 	#[test]
