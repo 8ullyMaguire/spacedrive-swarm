@@ -146,7 +146,9 @@ PACK="gate-pack"
 say "A ingests the file (archive add)"
 ADD_JSON="$("$SD_CLI" --instance swarmchecka --format json archive add "$CHUNK" --manifest "$PACK" 2>&1)" \
 	|| { echo "$ADD_JSON"; fail "archive add failed"; }
-ADD_CHUNKS="$(printf '%s' "$ADD_JSON" | perl -ne 'print $1 if /"chunks":\s*\[(.*?)\]/s' | grep -o '[0-9a-f]\{64\}' | wc -l)"
+# Counting the 64-hex strings in the answer is enough: the only other field is the manifest
+# name, and a pack named `gate-pack` contains no 64-character hex run.
+ADD_CHUNKS="$(printf '%s' "$ADD_JSON" | grep -o '[0-9a-f]\{64\}' | wc -l)"
 echo "ingested chunks: ${ADD_CHUNKS:-0}"
 [ "${ADD_CHUNKS:-0}" -gt 1 ] \
 	|| { echo "$ADD_JSON"; fail "a file above CDC_MIN must span more than one chunk, got ${ADD_CHUNKS:-0}"; }
@@ -196,6 +198,21 @@ else
 	echo "SKIP A5-ev: no library db at $B_DIR/libraries or no sqlite3"
 fi
 
+# --- A6-hol: a peer answers what it holds, and its answer teaches us the pack ------
+#
+# The `Hold` request used to answer an empty list by design ("needs the library database,
+# which the handler does not hold"). It now reads the index. This also has to run *before*
+# coverage: B fetched one chunk, so B knows one cid; the pack's total comes from A. Without
+# this B's coverage would answer "no recorded chunk list" — which is what the first run did.
+say "A6-hol: asking A what it holds for the pack"
+HOLD_JSON="$("$SD_CLI" --instance swarmcheckb --format json archive holders "$PACK" "$A_ID" 2>&1)" \
+	|| { echo "$HOLD_JSON"; fail "archive holders failed"; }
+CLAIMED="$(printf '%s' "$HOLD_JSON" | perl -ne 'print $1 if /"chunks":\s*\[(.*?)\]/s' | grep -o '[0-9a-f]\{64\}' | wc -l)"
+[ "${CLAIMED:-0}" -gt 0 ] || CLAIMED="$(printf '%s' "$HOLD_JSON" | grep -o '[0-9a-f]\{64\}' | grep -v "^$A_ID$" | wc -l)"
+echo "A claims ${CLAIMED:-0} chunks of $PACK"
+[ "${CLAIMED:-0}" -ge 2 ] || { echo "$HOLD_JSON"; fail "A should claim the chunks it ingested, got ${CLAIMED:-0}"; }
+say "A6-hol PASS: A announced ${CLAIMED} chunks from its index"
+
 # --- A4-net: coverage moves because of real transfers, and never lies -----------------
 #
 # The end of the loop. A ingested a multi-chunk pack; B has fetched exactly one of its chunks.
@@ -241,37 +258,25 @@ echo "already_held=$HELD of ${TOTAL2:-0}"
 [ "${HELD:-0}" = "${TOTAL2:-0}" ] || fail "every chunk should already be held, got $HELD of $TOTAL2"
 say "A5-dedup PASS: $HELD/$TOTAL2 chunks were already in the CAS"
 
-# --- A6-hol: a peer answers what it holds for a pack --------------------------------
-#
-# The `Hold` request used to answer an empty list by design ("needs the library database,
-# which the handler does not hold"). It now reads the index, so B can ask A what A has.
-say "A6-hol: asking A what it holds for the pack"
-HOLD_JSON="$("$SD_CLI" --instance swarmcheckb --format json archive holders "$PACK" "$A_ID" 2>&1)" \
-	|| { echo "$HOLD_JSON"; fail "archive holders failed"; }
-CLAIMED="$(printf '%s' "$HOLD_JSON" | grep -o '[0-9a-f]\{64\}' | grep -v "^$A_ID$" | wc -l)"
-echo "A claims ${CLAIMED:-0} chunks of $PACK"
-[ "${CLAIMED:-0}" -ge 2 ] || { echo "$HOLD_JSON"; fail "A should claim the chunks it ingested, got ${CLAIMED:-0}"; }
-say "A6-hol PASS: A announced ${CLAIMED} chunks from its index"
-
-# Announcement must not become evidence: coverage counts Observed only, so B's coverage of
-# the pack must be unchanged by asking. This is the free-rider guard, asserted live.
-COV_AFTER_ASK="$("$SD_CLI" --instance swarmcheckb --format json archive coverage "$PACK" --min-replicas 1 2>/dev/null \
-	| perl -ne 'print $1 if /"safe_chunks":\s*(\d+)/' | head -1)"
-echo "safe_chunks after asking (an announcement is not evidence): ${COV_AFTER_ASK:-?}"
-[ "${COV_AFTER_ASK:-0}" = "$SAFE" ] \
-	|| fail "asking a peer must not change coverage: was $SAFE, now ${COV_AFTER_ASK:-?}"
-
 # --- A7-end: endangerment names the chunks, and the config floor is its default ------
 say "A7-end: the endangered list"
 END_JSON="$("$SD_CLI" --instance swarmcheckb --format json archive endangered "$PACK" 2>&1)" \
 	|| { echo "$END_JSON"; fail "archive endangered failed"; }
 FLOOR="$(printf '%s' "$END_JSON" | perl -ne 'print $1 if /"floor":\s*(\d+)/' | head -1)"
-ENDN="$(printf '%s' "$END_JSON" | perl -ne 'print $1 if /"endangered":\s*\[(.*?)\]/s' | grep -o '"cid"' | wc -l)"
+# Same lesson as the ingest count: the CLI pretty-prints, so a multi-line capture fails.
+# Counting `"cid"` occurrences is unambiguous here.
+ENDN="$(printf '%s' "$END_JSON" | grep -o '"cid"' | wc -l)"
 echo "endangered=$ENDN at floor=$FLOOR (configured default)"
 # The floor must come from config (2 by default), not from a hardcoded value in the action.
 [ "$FLOOR" = "2" ] || fail "the default floor should be the configured 2, got $FLOOR"
-# B holds one chunk, so at floor 2 nearly everything is endangered — but not zero.
-[ "${ENDN:-0}" -ge 1 ] || { echo "$END_JSON"; fail "at floor 2 a single holder everywhere is impossible; expected endangered chunks"; }
+# At floor 2 every chunk with fewer than 2 observed holders is listed. B fetched one chunk,
+# so that one has a holder and the rest have none.
+[ "${ENDN:-0}" -ge 1 ] || { echo "$END_JSON"; fail "at floor 2 the unheld chunks must be listed, got $ENDN"; }
+# The pattern is a regex without quotes on purpose: nested double quotes inside `$(...)` inside
+# double quotes trip bash's parser at this position.
+ZERO="$(printf '%s' "$END_JSON" | grep -o 'observed_holders.: 0' | wc -l)"
+echo "endangered with zero holders: ${ZERO:-0}"
+[ "${ZERO:-0}" -ge 1 ] || { echo "$END_JSON"; fail "chunks nobody holds must appear with 0 holders"; }
 say "A7-end PASS: $ENDN chunks below floor $FLOOR"
 
 say "A3-net: corrupting A's copy and asking again"

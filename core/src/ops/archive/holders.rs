@@ -95,6 +95,26 @@ impl LibraryAction for HoldersAction {
 			.map_err(|e| ActionError::Internal(e.to_string()))?;
 		let _ = send.finish();
 
+		// Learn the pack's shape, if this node does not already know it.
+		//
+		// A node that fetched a chunk knows one chunk; a node that ingested the file knows the
+		// whole pack. Coverage asks "how much of this pack is safe", which needs the total, so
+		// the answer has to come from a peer that has it. Deliberately only when we have no
+		// record: a peer that could shorten a pack we already know would be able to inflate our
+		// coverage by shrinking the denominator, which is the same class of lie as counting only
+		// held chunks. The list is peer-supplied and worth exactly as much as the peer; the
+		// bytes are not, because those are hash-verified on arrival.
+		if !chunks.is_empty() {
+			let known = swarm::records::pack_cids(&library, &self.input.manifest)
+				.await
+				.map_err(ActionError::Internal)?;
+			if known.is_empty() {
+				swarm::records::record_pack_chunks(&library, &self.input.manifest, &chunks)
+					.await
+					.map_err(ActionError::Internal)?;
+			}
+		}
+
 		// Record the claim for every chunk the peer named, as `Announced`. This is what makes
 		// discovery worth doing twice: the next fetch for this pack knows who to ask, and
 		// coverage still will not count any of it until bytes arrive.
