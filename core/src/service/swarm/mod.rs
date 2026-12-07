@@ -65,6 +65,25 @@ pub async fn endangered_floor(context: &CoreContext) -> u32 {
 	.unwrap_or(2)
 }
 
+/// How many peers the swarm may talk to at once.
+///
+/// The reader `swarm.parallel_peers` never had. It matters exactly where a pack is filled: one
+/// chunk at a time over one peer is the throughput of a single TCP stream, and a pack of forty
+/// chunks from four peers should not take forty sequential round trips. Without a bound here
+/// the knob is decoration, which is the failure it was added to avoid.
+pub async fn parallel_peers(context: &CoreContext) -> usize {
+	let data_dir = context.data_dir.clone();
+	tokio::task::spawn_blocking(move || {
+		crate::config::AppConfig::load_from(&data_dir)
+			.map(|config| config.swarm.parallel_peers)
+			.unwrap_or(4)
+	})
+	.await
+	.unwrap_or(4)
+	// A zero here would mean "never fetch", which is never what an operator meant.
+	.max(1) as usize
+}
+
 /// Refuses when the swarm is off, naming the key.
 ///
 /// Every swarm action calls this before touching a table, so `swarm.enabled = false` produces

@@ -279,6 +279,34 @@ echo "endangered with zero holders: ${ZERO:-0}"
 [ "${ZERO:-0}" -ge 1 ] || { echo "$END_JSON"; fail "chunks nobody holds must appear with 0 holders"; }
 say "A7-end PASS: $ENDN chunks below floor $FLOOR"
 
+# --- A8-pull: fill the whole pack from one peer, several chunks at a time --------------
+#
+# `archive.pull` is the action `swarm.parallel_peers` exists for: it fetches every chunk of a
+# pack this node is missing, keeping up to `parallel_peers` streams in flight. Until this
+# existed the knob was a serde default with no reader.
+#
+# B holds one chunk of `gate-pack` and A holds the lot, so a pull must report exactly the
+# remainder as fetched and nothing as missing. The number fetched plus the number skipped must
+# equal the pack, which is the arithmetic that catches a pull that quietly drops chunks.
+say "A8-pull: filling the pack from A"
+PULL_JSON="$("$SD_CLI" --instance swarmcheckb --format json archive pull "$PACK" --peer "$A_ID" 2>&1)" \
+	|| { echo "$PULL_JSON"; fail "archive pull failed"; }
+P_FETCHED="$(printf '%s' "$PULL_JSON" | perl -ne 'print $1 if /"fetched":\s*(\d+)/' | head -1)"
+P_SKIPPED="$(printf '%s' "$PULL_JSON" | perl -ne 'print $1 if /"skipped":\s*(\d+)/' | head -1)"
+P_MISSING="$(printf '%s' "$PULL_JSON" | perl -ne 'print $1 if /"missing":\s*(\d+)/' | head -1)"
+echo "pulled: fetched=$P_FETCHED skipped=$P_SKIPPED missing=$P_MISSING"
+[ "${P_MISSING:-1}" = "0" ] || { echo "$PULL_JSON"; fail "a pull from a peer holding the whole pack must miss nothing"; }
+[ "${P_SKIPPED:-0}" -ge 1 ] || fail "the chunk B already held must be skipped, not re-fetched"
+P_SUM=$(( ${P_FETCHED:-0} + ${P_SKIPPED:-0} ))
+[ "$P_SUM" = "$TOTAL" ] || fail "fetched+skipped=$P_SUM must equal the pack's $TOTAL chunks"
+
+# The pack is now whole on B, so coverage must be 10000 and the endangered list empty.
+COV_FULL="$("$SD_CLI" --instance swarmcheckb --format json archive coverage "$PACK" --min-replicas 1 2>/dev/null \
+	| perl -ne 'print $1 if /"coverage_bp":\s*(\d+)/' | head -1)"
+echo "coverage after pull: ${COV_FULL} bp"
+[ "$COV_FULL" = "10000" ] || fail "a fully pulled pack at min-replicas=1 must read 10000, got $COV_FULL"
+say "A8-pull PASS: fetched $P_FETCHED, skipped $P_SKIPPED, pack complete on B"
+
 say "A3-net: corrupting A's copy and asking again"
 printf 'corruption' >>"$A_OBJ"
 B_OBJ="$B_DIR/archive/objects/${CID:0:2}/$CID"

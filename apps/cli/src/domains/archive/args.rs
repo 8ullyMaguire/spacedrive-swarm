@@ -1,7 +1,7 @@
 use clap::Args;
 
 use sd_core::ops::archive::{
-	AddInput, CoverageInput, EndangeredInput, FetchInput, HoldersInput, PackInput,
+	AddInput, CoverageInput, EndangeredInput, FetchInput, HoldersInput, PackInput, PullInput,
 };
 
 #[derive(Args, Debug)]
@@ -119,6 +119,26 @@ impl From<HoldersArgs> for HoldersInput {
 		Self {
 			manifest: args.manifest,
 			node_id: args.node_id,
+		}
+	}
+}
+
+#[derive(Args, Debug)]
+pub struct PullArgs {
+	/// The pack's manifest id
+	pub manifest: String,
+
+	/// Peers to pull from. Repeat the flag for several; chunks are spread across them
+	/// and up to swarm.parallel_peers chunks are in flight at once.
+	#[arg(long = "peer", required = true, num_args = 1..)]
+	pub node_ids: Vec<String>,
+}
+
+impl From<PullArgs> for PullInput {
+	fn from(args: PullArgs) -> Self {
+		Self {
+			manifest: args.manifest,
+			node_ids: args.node_ids,
 		}
 	}
 }

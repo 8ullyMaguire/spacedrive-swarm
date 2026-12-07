@@ -17,7 +17,8 @@ use crate::util::prelude::*;
 
 use sd_core::ops::archive::{
 	AddInput, AddOutput, CoverageInput, CoverageOutput, EndangeredInput, EndangeredOutput,
-	FetchInput, FetchOutput, HoldersInput, HoldersOutput, PackInput, PackOutput,
+	FetchInput, FetchOutput, HoldersInput, HoldersOutput, PackInput, PackOutput, PullInput,
+	PullOutput,
 };
 
 use self::args::*;
@@ -36,6 +37,8 @@ pub enum ArchiveCmd {
 	Endangered(EndangeredArgs),
 	/// Ask a peer which chunks of a pack it holds
 	Holders(HoldersArgs),
+	/// Fill this node's copy of a pack from peers, several chunks at a time
+	Pull(PullArgs),
 }
 
 pub async fn run(ctx: &Context, cmd: ArchiveCmd) -> Result<()> {
@@ -46,6 +49,7 @@ pub async fn run(ctx: &Context, cmd: ArchiveCmd) -> Result<()> {
 		ArchiveCmd::Add(args) => run_add(ctx, args).await,
 		ArchiveCmd::Endangered(args) => run_endangered(ctx, args).await,
 		ArchiveCmd::Holders(args) => run_holders(ctx, args).await,
+		ArchiveCmd::Pull(args) => run_pull(ctx, args).await,
 	}
 }
 
@@ -164,5 +168,24 @@ async fn run_coverage(ctx: &Context, args: CoverageArgs) -> Result<()> {
 		}
 	});
 
+	Ok(())
+}
+
+async fn run_pull(ctx: &Context, args: PullArgs) -> Result<()> {
+	let input: PullInput = args.into();
+	let out: PullOutput = execute_action!(ctx, input);
+
+	print_output!(ctx, &out, |o: &PullOutput| {
+		println!(
+			"pack {} : fetched {}, skipped {} already held, {} missing",
+			o.manifest, o.fetched, o.skipped, o.missing
+		);
+		if !o.unreachable.is_empty() {
+			println!("unreachable peers: {}", o.unreachable.join(", "));
+		}
+		for c in &o.missing_cids {
+			println!("  missing {c}");
+		}
+	});
 	Ok(())
 }
