@@ -140,21 +140,25 @@ echo "cid=$CID"
 say "A ingests the chunk into its CAS"
 # The swarm has no 'put from a local file' action yet — that is the ingest path, a separate
 # task. This script therefore writes the chunk straight into A's CAS layout, which is
-# <data>/archive/objects/<cid>. Doing it by hand keeps this gate about the *network* rather
-# than about an ingest action that does not exist, and the CAS layout is a documented
-# constant (`store::store_root`).
-A_OBJ="$A_DIR/archive/objects/$CID"
+# <data>/archive/objects/<first 2 hex>/<cid>. Doing it by hand keeps this gate about the
+# *network* rather than about an ingest action that does not exist.
+#
+# The two-character shard directory is not decoration: `ChunkStore::path_of` splits the cid
+# and stores it under its own prefix, so a flat copy at <root>/<cid> is invisible to the
+# handler, which reports "peer does not hold <cid>" for a file sitting right there. That
+# mistake cost a run — the harness wrote a layout the store never reads.
+A_OBJ="$A_DIR/archive/objects/${CID:0:2}/$CID"
 mkdir -p "$(dirname "$A_OBJ")"
 cp "$CHUNK" "$A_OBJ"
 say "A holds $A_OBJ"
 
 say "B fetches by cid from A"
 "$SD_CLI" --instance swarmcheckb archive fetch "$CID" "$A_ID" || fail "fetch action failed"
-[ -f "$B_DIR/archive/objects/$CID" ] || fail "B has no object at archive/objects/$CID after fetching"
+[ -f "$B_DIR/archive/objects/${CID:0:2}/$CID" ] || fail "B has no object at archive/objects/${CID:0:2}/$CID after fetching"
 
 say "comparing bytes"
 A_SUM="$(sha256sum "$CHUNK" | cut -d' ' -f1)"
-B_SUM="$(sha256sum "$B_DIR/archive/objects/$CID" | cut -d' ' -f1)"
+B_SUM="$(sha256sum "$B_DIR/archive/objects/${CID:0:2}/$CID" | cut -d' ' -f1)"
 echo "A sha256=$A_SUM"
 echo "B sha256=$B_SUM"
 [ "$A_SUM" = "$B_SUM" ] || fail "bytes differ across the two nodes"
