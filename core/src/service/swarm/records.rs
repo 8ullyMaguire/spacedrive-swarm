@@ -159,6 +159,22 @@ pub async fn record_held_chunk(
 	Ok(())
 }
 
+/// Every cid this node's table says it holds.
+///
+/// The set `archive.orphans` sweeps the disk against. A count is not enough for that question:
+/// "I hold 40 chunks" and "the store has 44 files" cannot be reconciled without the names, and
+/// reconciling them is the whole point of the report.
+pub async fn all_held_cids(library: &Arc<Library>) -> Result<std::collections::BTreeSet<String>, String> {
+	use crate::infra::db::entities::swarm_chunk::{Column as ChunkColumn, Entity as ChunkEntity};
+	use sea_orm::EntityTrait;
+
+	let rows = ChunkEntity::find()
+		.all(library.db().conn())
+		.await
+		.map_err(|e| format!("listing held chunks: {e}"))?;
+	Ok(rows.into_iter().map(|r| r.cid).collect())
+}
+
 /// How many chunks this node's table says it holds.
 ///
 /// The cheap answer to "what do I hold", and the one that does not touch the disk. A chunk

@@ -1,7 +1,8 @@
 use clap::Args;
 
 use sd_core::ops::archive::{
-	AddInput, CoverageInput, EndangeredInput, FetchInput, HoldersInput, PackInput, PullInput,
+	AddInput, CoverageInput, EndangeredInput, FetchInput, HoldersInput, OrphansInput, PackInput,
+	PullInput,
 };
 
 #[derive(Args, Debug)]
@@ -140,5 +141,18 @@ impl From<PullArgs> for PullInput {
 			manifest: args.manifest,
 			node_ids: args.node_ids,
 		}
+	}
+}
+
+#[derive(Args, Debug)]
+pub struct OrphansArgs {
+	/// Stop after this many orphans
+	#[arg(long)]
+	pub limit: Option<u32>,
+}
+
+impl From<OrphansArgs> for OrphansInput {
+	fn from(args: OrphansArgs) -> Self {
+		Self { limit: args.limit }
 	}
 }

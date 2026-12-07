@@ -17,8 +17,8 @@ use crate::util::prelude::*;
 
 use sd_core::ops::archive::{
 	AddInput, AddOutput, CoverageInput, CoverageOutput, EndangeredInput, EndangeredOutput,
-	FetchInput, FetchOutput, HoldersInput, HoldersOutput, PackInput, PackOutput, PullInput,
-	PullOutput,
+	FetchInput, FetchOutput, HoldersInput, HoldersOutput, OrphansInput, OrphansOutput, PackInput,
+	PackOutput, PullInput, PullOutput,
 };
 
 use self::args::*;
@@ -39,6 +39,8 @@ pub enum ArchiveCmd {
 	Holders(HoldersArgs),
 	/// Fill this node's copy of a pack from peers, several chunks at a time
 	Pull(PullArgs),
+	/// List objects on disk that the index does not know about
+	Orphans(OrphansArgs),
 }
 
 pub async fn run(ctx: &Context, cmd: ArchiveCmd) -> Result<()> {
@@ -50,6 +52,7 @@ pub async fn run(ctx: &Context, cmd: ArchiveCmd) -> Result<()> {
 		ArchiveCmd::Endangered(args) => run_endangered(ctx, args).await,
 		ArchiveCmd::Holders(args) => run_holders(ctx, args).await,
 		ArchiveCmd::Pull(args) => run_pull(ctx, args).await,
+		ArchiveCmd::Orphans(args) => run_orphans(ctx, args).await,
 	}
 }
 
@@ -185,6 +188,27 @@ async fn run_pull(ctx: &Context, args: PullArgs) -> Result<()> {
 		}
 		for c in &o.missing_cids {
 			println!("  missing {c}");
+		}
+	});
+	Ok(())
+}
+
+async fn run_orphans(ctx: &Context, args: OrphansArgs) -> Result<()> {
+	let input: OrphansInput = args.into();
+	let out: OrphansOutput = execute_action!(ctx, input);
+
+	print_output!(ctx, &out, |o: &OrphansOutput| {
+		println!(
+			"{} orphaned object(s) of {} bytes, {} object(s) on disk{}",
+			o.orphans.len(),
+			o.orphan_bytes,
+			o.scanned,
+			if o.truncated { " (truncated)" } else { "" }
+		);
+		// Deliberately a report, not a delete: an object no pack references may still be the
+		// only copy of a chunk somebody is about to re-add. The list is for a human to decide on.
+		for cid in &o.orphans {
+			println!("  {cid}");
 		}
 	});
 	Ok(())

@@ -32,6 +32,7 @@ pub mod coverage;
 pub mod endangered;
 pub mod fetch;
 pub mod holders;
+pub mod orphans;
 pub mod pack;
 pub mod pull;
 
@@ -39,6 +40,7 @@ pub use add::{AddAction, AddInput, AddOutput};
 pub use coverage::{CoverageAction, CoverageInput, CoverageOutput};
 pub use endangered::{EndangeredAction, EndangeredInput, EndangeredOutput};
 pub use holders::{HoldersAction, HoldersInput, HoldersOutput};
+pub use orphans::{OrphansAction, OrphansInput, OrphansOutput};
 pub use pull::{PullAction, PullInput, PullOutput};
 pub use fetch::{FetchAction, FetchInput, FetchOutput};
 pub use pack::{PackAction, PackInput, PackOutput};
