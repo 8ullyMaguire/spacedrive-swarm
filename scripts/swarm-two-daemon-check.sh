@@ -153,7 +153,9 @@ cp "$CHUNK" "$A_OBJ"
 say "A holds $A_OBJ"
 
 say "B fetches by cid from A"
-"$SD_CLI" --instance swarmcheckb archive fetch "$CID" "$A_ID" || fail "fetch action failed"
+PACK="gate-pack-$CID"
+"$SD_CLI" --instance swarmcheckb archive fetch "$CID" "$A_ID" --manifest "$PACK" \
+	|| fail "fetch action failed"
 [ -f "$B_DIR/archive/objects/${CID:0:2}/$CID" ] || fail "B has no object at archive/objects/${CID:0:2}/$CID after fetching"
 
 say "comparing bytes"
@@ -171,11 +173,29 @@ say "A2-net PASS: B fetched $CID over Iroh with identical bytes"
 # so A should answer Missing rather than relay bytes whose name it can no longer honour.
 # This is the property the whole design exists for, and it is a *live* claim: the fetch
 # above proves the happy path, this one proves the refusal travels.
+# --- A5-ev: a verified fetch records an observed location ------------------------------
+#
+# The reason `--manifest` exists. Before this, a fetch wrote bytes and recorded nothing, so
+# coverage could never move because of network activity. `chunk_locations` must now carry
+# (cid, A's device, this pack, 'observed').
+say "A5-ev: checking that the fetch recorded an observed holder"
+LIB_DB="$(find "$B_DIR/libraries" -name "*.db" -o -name "*.sqlite*" 2>/dev/null | head -1)"
+if [ -n "$LIB_DB" ] && command -v sqlite3 >/dev/null 2>&1; then
+	ROW="$(sqlite3 "$LIB_DB" "select cid, manifest, evidence from chunk_locations where cid='$CID'" 2>/dev/null | head -1)"
+	echo "chunk_locations: ${ROW:-<none>}"
+	case "$ROW" in
+		*"$CID"*observed*) say "A5-ev PASS: a verified fetch recorded an observed holder" ;;
+		*) fail "no observed location recorded for $CID (got '${ROW:-<none>}')" ;;
+	esac
+else
+	echo "SKIP A5-ev: no library db at $B_DIR/libraries or no sqlite3"
+fi
+
 say "A3-net: corrupting A's copy and asking again"
 printf 'corruption' >>"$A_OBJ"
 B_OBJ="$B_DIR/archive/objects/${CID:0:2}/$CID"
 BEFORE_SUM="$(sha256sum "$B_OBJ" | cut -d' ' -f1)"
-if "$SD_CLI" --instance swarmcheckb archive fetch "$CID" "$A_ID" 2>"$WORK/a3.err"; then
+if "$SD_CLI" --instance swarmcheckb archive fetch "$CID" "$A_ID" --manifest "$PACK" 2>"$WORK/a3.err"; then
 	fail "A served a corrupted chunk instead of refusing it"
 fi
 grep -qi "does not hold\|corrupt\|mismatch" "$WORK/a3.err" \
@@ -209,7 +229,7 @@ PIDS+=($!)
 wait_for_log "$WORK/b-off.log" "Spacedrive Server listening" \
 	|| { tail -20 "$WORK/b-off.log"; fail "B never restarted with the swarm off"; }
 wait_for_node_id swarmcheckb >/dev/null || fail "B stopped answering network status"
-if "$SD_CLI" --instance swarmcheckb archive fetch "$CID" "$A_ID" 2>"$WORK/a7.err"; then
+if "$SD_CLI" --instance swarmcheckb archive fetch "$CID" "$A_ID" --manifest "$PACK" 2>"$WORK/a7.err"; then
 	fail "archive fetch succeeded with swarm.enabled = false"
 fi
 grep -qi "swarm is off" "$WORK/a7.err" \

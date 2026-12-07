@@ -9,8 +9,6 @@ use std::sync::Arc;
 
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
-use uuid::Uuid;
-
 use crate::{domain::swarm::Evidence, library::Library};
 
 /// Records the chunks a pack is supposed to contain.
@@ -92,7 +90,7 @@ pub async fn pack_cids(library: &Arc<Library>, manifest: &str) -> Result<Vec<Str
 	Ok(rows.into_iter().map(|r| r.cid).collect())
 }
 
-/// Records that `device_id` was seen serving `cid` while answering for `manifest`.
+/// Records that `holder` (a peer's Iroh node id) was seen serving `cid` for `manifest`.
 ///
 /// Called after a fetch whose bytes were verified against the cid — that is what makes this
 /// `Observed` rather than `Announced`. The distinction is the whole point of the evidence
@@ -106,7 +104,7 @@ pub async fn record_observed_holder(
 	library: &Arc<Library>,
 	manifest: &str,
 	cid: &str,
-	device_id: Uuid,
+	holder: &str,
 ) -> Result<(), String> {
 	use crate::infra::db::entities::chunk_location::{
 		ActiveModel as LocationModel, Column as LocationColumn, Entity as ChunkLocation,
@@ -120,16 +118,22 @@ pub async fn record_observed_holder(
 	sd_backup_format::ids::ObjectName::parse(cid)
 		.map_err(|_| format!("`{cid}` is not a chunk cid"))?;
 
+	// The holder must look like an Iroh node id. A row naming a holder that cannot exist would
+	// count a replica nobody can dial, which is the failure mode coverage must never have.
+	if holder.len() != 64 || !holder.bytes().all(|b| b.is_ascii_hexdigit()) {
+		return Err(format!("`{holder}` is not a node id"));
+	}
+
 	ChunkLocation::insert(LocationModel {
 		id: sea_orm::NotSet,
 		cid: Set(cid.to_string()),
-		device_id: Set(device_id),
+		holder: Set(holder.to_string()),
 		manifest: Set(manifest.to_string()),
 		evidence: Set(Evidence::Observed.as_str().to_string()),
 		at: Set(now),
 	})
 	.on_conflict(
-		OnConflict::columns([LocationColumn::Cid, LocationColumn::DeviceId])
+		OnConflict::columns([LocationColumn::Cid, LocationColumn::Holder])
 			.update_columns([
 				LocationColumn::Manifest,
 				LocationColumn::Evidence,

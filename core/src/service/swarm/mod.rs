@@ -94,7 +94,7 @@ pub async fn holders_by_cid(
 		by_cid
 			.entry(row.cid)
 			.or_default()
-			.insert(row.device_id.to_string());
+			.insert(row.holder.clone());
 	}
 	Ok(by_cid
 		.into_iter()
@@ -134,7 +134,7 @@ pub async fn holders_for(library: &Library, manifest: &str) -> Result<Vec<Vec<St
 		by_cid
 			.entry(row.cid)
 			.or_default()
-			.insert(row.device_id.to_string());
+			.insert(row.holder.clone());
 	}
 	Ok(by_cid
 		.into_values()

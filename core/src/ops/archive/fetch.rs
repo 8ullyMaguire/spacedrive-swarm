@@ -119,34 +119,23 @@ impl LibraryAction for FetchAction {
 
 		// Credit the peer, now that the bytes have been verified against the cid.
 		//
-		// This is the strongest evidence the system has, and worth stating precisely: the
-		// peer produced bytes whose BLAKE3 equals the name asked for, and `fetch_chunk`
-		// checked that *before* writing. A peer cannot earn a location row by claiming a
-		// chunk — only by serving it — so crediting a fetch cannot inflate coverage. The
-		// peer's uuid is resolved from the node id it dialled under; if it is unknown (an
-		// unpaired peer that still answered), the bytes are kept but no location is recorded,
-		// because a location is keyed by device and inventing one would be a fiction.
-		match networking
-			.device_registry()
-			.read()
-			.await
-			.get_device_by_node(node_id)
-		{
-			Some(device_id) => {
-				swarm::records::record_observed_holder(
-					&library,
-					&self.input.manifest,
-					&self.input.cid,
-					device_id,
-				)
-				.await
-				.map_err(ActionError::Internal)?;
-			}
-			None => {
-				// Not an error: the chunk is stored and usable. But it is worth saying, so a
-				// caller wondering why coverage did not move gets the reason in the result.
-			}
-		}
+		// This is the strongest evidence the system has, and worth stating precisely: the peer
+		// produced bytes whose BLAKE3 equals the name asked for, and `fetch_chunk` checked
+		// that *before* writing. A peer cannot earn a location row by claiming a chunk — only
+		// by serving one — so crediting a fetch cannot inflate coverage.
+		//
+		// The holder recorded is the Iroh node id the connection was authenticated under, not a
+		// Spacedrive device uuid. The node id exists and is unforgeable without pairing; keying
+		// this on the uuid meant a successful fetch from an unpaired peer recorded nothing at
+		// all, which is how the first live evidence write vanished (2026-12-07).
+		swarm::records::record_observed_holder(
+			&library,
+			&self.input.manifest,
+			&self.input.cid,
+			&self.input.node_id,
+		)
+		.await
+		.map_err(ActionError::Internal)?;
 
 		Ok(FetchOutput {
 			cid: self.input.cid,
