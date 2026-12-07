@@ -184,3 +184,35 @@ AFTER_SUM="$(sha256sum "$B_OBJ" | cut -d' ' -f1)"
 [ "$BEFORE_SUM" = "$AFTER_SUM" ] || fail "the refused fetch overwrote B's good copy"
 echo "refusal: $(tail -1 "$WORK/a3.err")"
 say "A3-net PASS: A refused corrupted bytes, B's stored copy untouched"
+
+# --- A7: swarm.enabled = false refuses the action ------------------------------------
+#
+# Flip the switch in B's own config and restart it. The action door is the observable
+# surface: with the swarm off, `archive fetch` must refuse by name rather than half-work.
+# This cannot assert socket absence — the ALPN is advertised unconditionally because the
+# endpoint is built before a config handle exists (see A7 in the plan) — so the assertion
+# is deliberately about the action, which is what every client actually calls.
+say "A7: switching the swarm off in B's config"
+CFG="$B_DIR/spacedrive.json"
+[ -f "$CFG" ] || fail "no config at $CFG"
+python3 - "$CFG" <<'PYEOF'
+import json, sys
+path = sys.argv[1]
+cfg = json.load(open(path))
+cfg.setdefault("swarm", {})["enabled"] = False
+json.dump(cfg, open(path, "w"), indent=2)
+PYEOF
+kill "${PIDS[1]}" 2>/dev/null || true
+sleep 2
+"$SD_SERVER" --instance swarmcheckb --port 18082 --p2p >"$WORK/b-off.log" 2>&1 &
+PIDS+=($!)
+wait_for_log "$WORK/b-off.log" "Spacedrive Server listening" \
+	|| { tail -20 "$WORK/b-off.log"; fail "B never restarted with the swarm off"; }
+wait_for_node_id swarmcheckb >/dev/null || fail "B stopped answering network status"
+if "$SD_CLI" --instance swarmcheckb archive fetch "$CID" "$A_ID" 2>"$WORK/a7.err"; then
+	fail "archive fetch succeeded with swarm.enabled = false"
+fi
+grep -qi "swarm is off" "$WORK/a7.err" \
+	|| { cat "$WORK/a7.err"; fail "A7 refused, but not with the named switch"; }
+echo "refusal: $(tail -1 "$WORK/a7.err")"
+say "A7 PASS: with the swarm off the action refuses by name"
