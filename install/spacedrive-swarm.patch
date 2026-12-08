@@ -629,3 +629,16 @@ index d201905c4..7e4df1574 100644
  pub mod file_delete;
  pub mod file_transfer;
  pub mod job_activity;
+diff --git a/core/src/testing/integration_utils.rs b/core/src/testing/integration_utils.rs
+index 42abf1d89..71ea82594 100644
+--- a/core/src/testing/integration_utils.rs
++++ b/core/src/testing/integration_utils.rs
+@@ -228,6 +228,8 @@ impl TestConfigBuilder {
+ 			backup: crate::config::app_config::BackupConfig::default(),
+ 			agent_mcp: crate::config::app_config::AgentMcpConfig::default(),
+ 			agent_bindings: crate::config::app_config::AgentBindingsConfig::default(),
++			#[cfg(feature = "swarm")]
++			swarm: crate::config::app_config::SwarmConfig::default(),
+ 		}
+ 	}
+ 
