@@ -11,7 +11,13 @@ pub struct CoverageArgs {
 	pub manifest: String,
 
 	/// How many observed holders a chunk needs to count as safe
-	#[arg(long, default_value_t = 2)]
+	///
+	/// Default 1, not 2: `chunk_locations` is per-library, so a node observes only the
+	/// holders it has actually fetched from (or written itself). One library on one machine
+	/// can therefore never report 2 for a healthy pack, and a default of 2 printed a
+	/// permanent "0.00 %" that looked like data loss. Ask for 2 explicitly once there are
+	/// two daemons to observe each other.
+	#[arg(long, default_value_t = 1)]
 	pub min_replicas: u64,
 }
 

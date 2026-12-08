@@ -99,6 +99,24 @@ impl LibraryAction for AddAction {
 			.map_err(ActionError::Internal)?;
 
 		let store = swarm::store_for(&context);
+
+		// Who this node is, for the evidence row. A chunk this node holds and can serve is a
+		// replica, and coverage counts `Observed` rows — so an ingest that records only
+		// `chunks` (what I hold) and not a location leaves the local copy invisible to the
+		// metric it exists to move. That was the shipped behaviour: `archive coverage` read
+		// 0.00 % for a pack the node had just written, at every `--min-replicas`, and the CLI
+		// default of 2 was blamed for it.
+		//
+		// The holder must be this node's Iroh node id, because that is what the network
+		// authenticated and therefore what a peer can dial. Taking it from here rather than
+		// inventing a name is the same rule the fetch path follows.
+		let local_node_id = context.get_networking().await.and_then(|n| {
+			// The endpoint is the authority: without one there is nothing to serve a chunk
+			// *from*, so a location row naming this node would be unfalsifiable.
+			n.endpoint()?;
+			Some(n.node_id().to_string())
+		});
+
 		let mut cids = Vec::with_capacity(cut.len());
 		let mut already_held = 0u64;
 
@@ -134,6 +152,21 @@ impl LibraryAction for AddAction {
 				.await
 				.map_err(ActionError::Internal)?,
 		};
+
+		// Evidence is recorded against a manifest, so it has to be written after the name is
+		// known. `Observed`, not `Announced`: these bytes arrived at this node and were hashed
+		// here, which is what makes the claim checkable by anyone who asks.
+		//
+		// Optional on purpose: with networking off there is no node id to name, and an ingest
+		// is still a legitimate local operation. What must not happen is the silent version —
+		// a pack that reads 0 % while the node holds all of it — so the caller is told.
+		if let Some(holder) = &local_node_id {
+			for cid in &cids {
+				swarm::records::record_observed_holder(&library, &manifest, cid, holder)
+					.await
+					.map_err(ActionError::Internal)?;
+			}
+		}
 
 		swarm::records::record_pack_chunks(&library, &manifest, &cids)
 			.await

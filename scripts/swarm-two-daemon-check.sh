@@ -169,6 +169,22 @@ echo "ingested chunks: ${ADD_CHUNKS:-0}"
 [ "${ADD_CHUNKS:-0}" -gt 1 ] \
 	|| { echo "$ADD_JSON"; fail "a file above CDC_MIN must span more than one chunk, got ${ADD_CHUNKS:-0}"; }
 
+# --- A4-own: the ingesting node can see its own copy --------------------------------
+#
+# This is the shipped defect the first install showed: `archive.add` wrote the chunks and
+# recorded what it held, but never recorded *where* — so the one node that had every byte
+# reported `0.00 %` for its own pack, at any min-replicas. The CLI default of 2 was blamed
+# and lowered to 1 (which is right for other reasons: see A4-net), but a default cannot fix
+# a denominator that omits the local holder. Coverage must count the node that just wrote
+# the file, or it is measuring something other than "is this safe".
+say "A4-own: A's own coverage of the pack it just wrote"
+COV_A0="$(printf '%s' "$("$SD_CLI" --instance swarmchecka --format json archive coverage "$PACK" --min-replicas 1 2>/dev/null)" \
+	| perl -ne 'print $1 if /"coverage_bp":\s*(\d+)/' | head -1)"
+echo "A's coverage at min-replicas=1: ${COV_A0:-<none>} bp (A holds every chunk, so this must be 10000)"
+[ "$COV_A0" = "10000" ] \
+	|| fail "the node that ingested the pack must read full coverage at one replica, got '${COV_A0:-<none>}'"
+say "A4-own PASS: the ingesting node counts itself as a holder"
+
 # The chunk this run fetches is the pack's first, read back from the index rather than guessed.
 CID="$(printf '%s' "$ADD_JSON" | grep -o '[0-9a-f]\{64\}' | head -1)"
 [ ${#CID} -eq 64 ] || { echo "$ADD_JSON"; fail "could not read a chunk cid back from the ingest"; }
