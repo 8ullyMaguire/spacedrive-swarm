@@ -48,6 +48,21 @@ say() { echo "--- $*"; }
 [ -x "$SD_SERVER" ] || fail "no sd-server at $SD_SERVER (cargo build -p sd-server)"
 [ -x "$SD_CLI" ] || fail "no sd-cli at $SD_CLI (cargo build -p sd-cli)"
 
+# Refuse to run against a binary built without the swarm.
+#
+# Without this the gate is worse than useless when the feature is off: every `archive` command
+# fails, some checks read those failures as the expected refusal, and the run can end with a
+# green count while proving nothing. A gate must be able to fail for the right reason.
+#
+# The discriminator is the CLI's own help text, because it is generated from the command enum,
+# which is itself `#[cfg(feature = "swarm")]`. That makes this a real check of the artifact
+# rather than of a build flag someone remembered to pass.
+if ! "$SD_CLI" archive --help >/dev/null 2>&1; then
+	fail "REFUSING: $SD_CLI was built without the swarm feature (no \`archive\` command).
+  Rebuild with: cargo build -p sd-server -p sd-cli --features sd-server/swarm,sd-cli/swarm
+  A run against this binary proves nothing, so it is stopped here rather than counted."
+fi
+
 # Each run needs three pristine instances. Without this the gate is only repeatable by whoever
 # remembers to `rm -rf` them first: a leftover pack and its chunk rows make coverage read 10000
 # before any transfer, which looks like a pass and is the exact bug the coverage checks exist to
