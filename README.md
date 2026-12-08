@@ -1,361 +1,152 @@
-<p align="center">
-  <img src=".github/logo.png" alt="Spacedrive" width="120" height="120" />
-</p>
+# spacedrive-swarm
 
-<h1 align="center">Spacedrive</h1>
+ArchiveNet's chunk swarm, as a capability plugin for [Spacedrive](https://github.com/spacedriveapp/spacedrive).
 
-<p align="center">
-  <strong>Your data should not have to live on somebody else's computer to be useful.</strong>
-</p>
+Content-addressed chunks served over the Iroh endpoint Spacedrive already opens, a global
+holder index that records who is believed to hold what and on what evidence, and coverage and
+endangerment numbers computed against a pack's real chunk list rather than against whatever
+happens to be in the evidence table.
 
-<p align="center">
-  <a href="https://www.apache.org/licenses/LICENSE-2.0">
-    <img src="https://img.shields.io/static/v1?label=License&message=Apache-2.0&color=000" alt="Apache-2.0 license" />
-  </a>
-  <a href="https://github.com/spacedriveapp/spacedrive">
-    <img src="https://img.shields.io/static/v1?label=Core&message=Rust%20%2B%20TypeScript&color=DEA584" alt="Rust and TypeScript" />
-  </a>
-  <a href="https://discord.gg/gTaF2Z44f5">
-    <img src="https://img.shields.io/discord/949090953497567312?label=Discord&color=5865F2" alt="Spacedrive Discord" />
-  </a>
-</p>
+> **Status: experimental.** This is a working plugin, gated behind a Cargo feature, with a gate
+> that runs two real daemons over a real socket. It is not upstream and it is not in
+> Spacedrive's release builds.
 
-<p align="center">
-  <a href="https://github.com/spacedriveapp/spacedrive/releases"><strong>Download</strong></a> &bull;
-  <a href="https://docs.spacedrive.com">Docs</a> &bull;
-  <a href="https://discord.gg/gTaF2Z44f5">Discord</a> &bull;
-  <a href="#build-from-source">Build from source</a>
-</p>
+## Why this is a plugin and not a fork
 
----
+The swarm was originally added straight to core, where disabling it was a runtime boolean that
+removed the handler but not the advertised ALPN — a peer still saw the protocol on the wire. The
+fix was structural: the plugin is a Cargo feature, so a build without it contains no swarm code,
+no swarm tables, no swarm ALPN, and no `archive.*` actions at all.
 
-> [!IMPORTANT]
-> **Spacedrive 2.0 Beta is planned for December 5, 2026.**
->
-> Beta commits to Spacedrive's data model and to preserving your library as
-> it evolves. The release makes self-owned storage practical across
-> your devices. It brings portable source indexes, private remote access, mounts, history,
-> and one API for people and software. beta.1 supports macOS and Linux;
-> Windows builds stay in the nightly.
->
-> Nightly CLI and daemon builds are available now from the
-> [nightly release](https://github.com/spacedriveapp/spacedrive/releases/tag/nightly).
-> They are unsigned, move with every push to `main`, and can break, so keep
-> backups of any library you point them at. See
-> [Install a nightly](#install-a-nightly). The beta will appear on the
-> [releases page](https://github.com/spacedriveapp/spacedrive/releases) when
-> it ships.
+That is also why this repository is small. **Everything that is genuinely the swarm lives here**
+(~3,600 lines, with its history). Everything that is *Spacedrive's* — the endpoint builder, the
+action registry, the migration list — is a patch you apply, about 350 lines across 16 files. The
+plugin does not fork Spacedrive; it installs into it.
 
-Spacedrive is open personal data infrastructure. It turns the storage you
-control into one private filesystem across your devices, drives, servers, and
-the clouds you choose.
+This repository is an extracted subtree: the commits are the real ones, filtered to the plugin's
+own paths. `UPSTREAM-README.md` is Spacedrive's README, kept because it was the root file of the
+tree this was cut from.
 
-Bring your data home without giving up search, protection, intelligence,
-sharing, or access from anywhere. No hosted account, no vendor control plane,
-no telemetry.
+## What it provides
 
-<p align="center">
-  <img src="docs/public/SDGridView.webp" alt="Spacedrive browsing files across devices and locations" />
-</p>
+Eight actions, reachable from `sd-cli` and every other client:
 
-## Own where your data lives
+| action | what it answers |
+|---|---|
+| `archive.add` | ingest a file into the content-addressed store and index its chunks |
+| `archive.pack` | publish a pack's chunk list, so coverage has a denominator |
+| `archive.coverage` | how much of a pack is safe, in basis points, under a replica policy |
+| `archive.endangered` | the specific chunks below the holder floor — what a sweep must fix |
+| `archive.holders` | which peers are believed to hold what, and on what evidence |
+| `archive.fetch` | fetch a chunk by cid from a peer, verifying the hash |
+| `archive.pull` | pull a whole pack, several chunks at a time |
+| `archive.orphans` | reconcile the index against disk. **Reports; never deletes.** |
 
-Cloud services made it feel normal for your files to live on someone else's
-computer. Personal files
-and behavioral data piled up on infrastructure whose security, policies, and
-future you do not control. Automated attacks increase
-the scale of that exposure. AI increases the value of accumulated data for
-training, inference, and profiling.
+There is no GC and no delete, deliberately. A preservation tool that can delete is a different
+risk class from one that reports.
 
-Owning the drive is the easy part. You still need to find files, reach them
-from another device, know what is backed up, recover earlier states, share on
-your terms, and notice when something changes.
+## Install
 
-Spacedrive does all of that while you decide where the bytes and metadata
-live. Local disks, removable media, NAS datasets, private servers, and
-offline archives are first-class homes. Cloud services remain optional sources
-and destinations.
+Requires a Spacedrive checkout at or near `7638d9e3c` (upstream `main`, 2026-12-08).
 
-Read the [Product Direction](docs/core/product-direction.mdx) for the complete
-product boundary.
+```sh
+# inside your Spacedrive checkout
+git apply --check ../spacedrive-swarm/install/spacedrive-swarm.patch   # verify first
+git apply            ../spacedrive-swarm/install/spacedrive-swarm.patch
 
-## One filesystem, every source
-
-A source can be a folder, a complete drive, a dataset on your NAS, another
-Spacedrive node, a cloud bucket, or an external service. Every source uses the
-same record shape and the same operations.
-
-Each source has a portable store with two kinds of knowledge: a generation
-that can be refreshed while the origin is available, and durable assertions
-that cannot be reconstructed from the files alone. Disconnect a drive and its
-catalog remains searchable. Move a source to another machine and its metadata
-can travel with it.
-
-- **A live index.** Watchers keep names, sizes, timestamps, and content state
-  current, so opening a folder never rescans the disk.
-- **Search across boundaries.** One search runs across local, remote, cloud,
-  and adapter sources.
-- **Stable identity.** Records survive moves. BLAKE3 content identities connect
-  copies of the same bytes across sources and devices.
-- **Fast duplicate detection.** Sampled hashes find candidates quickly. Full-byte
-  verification confirms equality before destructive cleanup.
-- **History that stays useful.** Freeze a source at a point in time, browse an
-  offline snapshot, and inspect which operation changed it.
-- **Provider exit.** Move data away from a service without losing the
-  organization, tags, history, and knowledge built around it.
-
-## Protection is part of the filesystem
-
-Keeping files safe is filesystem work.
-
-- Track integrity, redundancy, backup state, capacity, and unexpected changes.
-- Distinguish independent copies using physical drives, pools, and failure
-  domains.
-- Keep an inventory of drives that are offline, archived, lost, or retired.
-- Preserve unreadable records with their error instead of omitting them.
-- Run indexing, metadata extraction, previews, and search on infrastructure you
-  control by default.
-- Name every external recipient before file content or derived metadata
-  leaves your devices.
-
-An index snapshot preserves evidence about the filesystem. Provider versions
-and backups preserve the bytes. Spacedrive connects the two so you can
-understand what existed, where it lived, and how to recover it.
-
-## See every change before it happens
-
-The everyday threat to your files is an operation: a copy that overwrites the
-wrong folder, a cleanup that deletes the last copy, a merge that lands
-somewhere unintended. A durable filesystem protects your files from its own
-operations.
-
-Every operation that changes files answers two questions before it runs.
-Validation answers whether it may run and how: permissions, capacity, safety
-rules, and the exact strategy, enforced by the daemon rather than the dialog.
-Preview answers what will exist afterward, projected from the index without
-touching a file.
-
-- **Browse the result before it exists.** A preview serves the same listings
-  as the present filesystem, so you walk the outcome folder by folder before
-  a byte moves.
-- **Plan against offline storage.** The index answers for a drive sitting in
-  a drawer, so you can prepare a merge before you plug anything in.
-- **Get warnings only an indexed filesystem can give.** Three of these files
-  are the last copy of their content anywhere in your library.
-- **Skip duplicates on proof.** A file is treated as a copy only after
-  full-byte verification, never on a sampled hash.
-- **Trust the execution.** The daemon re-validates at dispatch, applies the
-  same policy against the live filesystem, and reports any divergence from
-  the plan.
-
-## Access anything from anywhere
-
-Pair Spacedrive nodes to browse and operate their authorized sources through
-the same interface. A live node serves queries, snapshots, byte ranges, jobs,
-and logs. Other nodes can cache projections and content without claiming
-authority over the source.
-
-Share a source or subtree with another person, device, or agent without merging
-libraries. The host decides what the recipient can see and do. The grant stays
-visible and revocable, while the recipient sees the shared data beside their
-own sources.
-
-Mount any source or subtree into macOS, Windows, or Linux. Files stream on
-demand from a local disk, another device, or a cloud provider through one byte
-plane. Range reads power mounts, transfers, previews, media playback, and video
-scrubbing without copying the whole file first.
-
-Peer connections use Iroh and QUIC with end-to-end encryption. Devices connect
-directly when they can and fall back to relays when they must.
-
-## One API for people and software
-
-The desktop app, web interface, mobile clients, CLI, generated SDKs, skills, and
-MCP server all call the same registered operations. A copy has the same input,
-progress, conflicts, and result whether a person clicks it or software invokes
-it.
-
-- Operations return structured data and stable identifiers.
-- Validate, preview, and execute are the same three verbs for every
-  operation and every client.
-- Long-running work becomes a durable job with progress, cancellation, restart
-  recovery, and logs.
-- Remote clients can inspect the same job state through an authorized session.
-- Capabilities are explicit, scoped, visible, and revocable.
-
-Spacedrive does not bundle an agent or choose a model for you. Use the CLI,
-skill, SDK, or MCP server with the agent you trust. Your agent gains a consistent
-filesystem interface without becoming the owner of your data. An agent
-validates first, shows you the plan, and commits the exact input it
-previewed. That is what makes destructive file operations safe to delegate.
-
-## Extend the filesystem
-
-The default installation stays small. Extensions add specialized support only
-when you need it.
-
-An extension can contribute:
-
-- A source adapter or storage backend.
-- File recognition through extensions, MIME types, UTTypes, magic bytes, and
-  provider metadata.
-- Typed metadata and search fields.
-- Preview renderers, thumbnails, proxies, video thumbstrips, and persistent
-  sidecars.
-- Registered jobs, actions, menus, settings, and focused views.
-
-Platform bridges can discover handlers already registered with macOS, Windows,
-and Linux. Heavy codecs, provider SDKs, and models remain outside the default
-binary. Extensions install from explicit packages and declare the access they
-need.
-
-## Architecture
-
-```mermaid
-flowchart TB
-    people[Desktop, web, mobile, CLI]
-    software[SDKs, skills, MCP]
-    operations[Typed operation registry]
-    daemon[Spacedrive daemon]
-    stores[Source stores, history, jobs]
-    local[Local drives and NAS]
-    remote[Remote Spacedrive nodes]
-    cloud[Cloud providers]
-    adapters[Adapters and extensions]
-
-    people --> operations
-    software --> operations
-    operations --> daemon
-    daemon --> stores
-    daemon --> local
-    daemon --> remote
-    daemon --> cloud
-    daemon --> adapters
+# copy the plugin itself into core
+cp -r ../spacedrive-swarm/core/src/service/swarm        core/src/service/
+cp -r ../spacedrive-swarm/core/src/ops/archive          core/src/ops/
+cp -r ../spacedrive-swarm/core/src/plugins/swarm        core/src/plugins/
+cp    ../spacedrive-swarm/core/src/domain/swarm.rs      core/src/domain/
+cp    ../spacedrive-swarm/core/src/service/network/protocol/chunk_swarm.rs \
+      core/src/service/network/protocol/
+cp    ../spacedrive-swarm/core/src/infra/db/entities/{chunk_location,pack_chunk,swarm_chunk}.rs \
+      core/src/infra/db/entities/
+cp    ../spacedrive-swarm/scripts/swarm-two-daemon-check.sh scripts/
 ```
 
-The Rust daemon owns filesystem identity, indexing, operations, policy, and
-durable work. Clients connect through JSON-RPC over local sockets or WebSockets.
-Network protocols use Iroh and QUIC. OpenDAL provides cloud storage backends.
-SQLite gives each source a portable store and FTS5 index.
+The patch is verified to apply against a pristine `upstream/main` checkout (`git apply --check`
+exits 0 as of `7638d9e3c`). It adds the `swarm` feature, the ALPN, the action registration, the
+CLI subcommand, and the entity/migration wiring; it does not touch any of the plugin's own files,
+so the two can be updated independently.
 
-Core operations are registered at compile time with type-safe inputs and
-outputs. Specta generates the TypeScript and Swift clients from those Rust
-types, so every interface shares one contract.
+`core/src/plugins/mod.rs` is shared with Spacedrive's own capability registry — if the version
+you are patching has one, keep its `Plugin` trait and add the swarm as a second implementor
+instead of replacing the file.
 
-## Install a nightly
+## Build
 
-The desktop app includes `sd`. Open Settings, then General, and choose
-Install under Command Line to put it on your `PATH`. The steps below are for
-machines without the app.
+The swarm is **off by default**, like every other heavy subsystem in Spacedrive:
 
-The [nightly release](https://github.com/spacedriveapp/spacedrive/releases/tag/nightly)
-carries `sd` and `sd-daemon` for macOS ARM64 (`macos-aarch64`), Linux
-x86-64 (`linux-x86_64`) and Windows x86-64 (`windows-x86_64`, as `.exe`
-files), each with a `.sha256` file. macOS and Linux are the supported
-platforms. Windows is a preview: the CLI and daemon build and pass their unit
-tests there, but the file operation, source and drive acceptance suites have
-not run on Windows, there is no desktop app, and `sd daemon install` does not
-set up auto-start, so run `sd-daemon` yourself. Download both binaries for
-your platform, verify them, and put them in a directory on your `PATH`:
-
-```bash
-shasum -a 256 -c sd-macos-aarch64.sha256 sd-daemon-macos-aarch64.sha256   # sha256sum -c on Linux
-chmod +x sd-macos-aarch64 sd-daemon-macos-aarch64
-mv sd-macos-aarch64 ~/.local/bin/sd
-mv sd-daemon-macos-aarch64 ~/.local/bin/sd-daemon
-sd daemon install
+```sh
+cargo build -p sd-core                                     # upstream Spacedrive: no swarm
+cargo build -p sd-server -p sd-cli --features sd-server/swarm,sd-cli/swarm   # with the swarm
 ```
 
-To let `sd` keep itself on the latest nightly:
+`sd-cli plugins` tells you which build you have:
 
-```bash
-sd config set update.channel nightly
-sd update --yes
-sd update install-timer
+```
+$ sd-cli plugins
+Capability plugins in this binary (1):
+  swarm
+    Content-addressed chunks shared over the paired Iroh endpoint, ...
+    owns 2 migration(s)
 ```
 
-The binaries are not signed with a Developer ID. On macOS, a browser download
-carries the quarantine attribute and Gatekeeper refuses to run it until you
-remove it with `xattr -d com.apple.quarantine sd sd-daemon`. Nightly builds
-follow `main` and can break or change schemas without migrations, so keep
-backups of any library you point them at.
+A build without the feature prints `No capability plugins are compiled into this binary.`
 
-## Build from source
+## Verify
 
-You need [Rust](https://rustup.rs/) 1.95 or newer (`rust-toolchain.toml` pins 1.97.1),
-[Bun](https://bun.sh) 1.3.4 (the version `package.json` and CI pin; a newer
-Bun rewrites `bun.lockb`), Node 20, and
-[just](https://github.com/casey/just).
+The gate runs two real daemons on loopback with two data directories and two Iroh endpoints, and
+checks that B's fetched bytes hash to the cid B asked for. It is the only test that crosses a
+socket; every other swarm test drives the handler over a duplex pipe.
 
-```bash
-git clone https://github.com/spacedriveapp/spacedrive
-cd spacedrive
-
-# Installs system dependencies on macOS, Linux, or Windows.
-./scripts/setup.sh              # .\scripts\setup.ps1 on Windows
-
-bun install
-cargo run -p xtask -- setup
+```sh
+./scripts/swarm-two-daemon-check.sh
 ```
 
-Run the daemon and your preferred client:
+Expected: **11 PASS / 0 FAIL / exit 0**, ending with
 
-```bash
-just dev-daemon     # Rust daemon
-just dev-desktop    # Desktop client
-just dev-server     # Headless server and web interface
-just dev-mobile     # Mobile client
+```
+--- A7 PASS: with the swarm off the action refuses by name
 ```
 
-The `sd-ffmpeg` crate is a default workspace member and links the FFmpeg
-development libraries installed on the host (`libavutil`, `libavformat`,
-`libavcodec`, `libavfilter`, `libavdevice`, `libswscale`, `libswresample`) and
-uses `libclang` to generate its bindings. `scripts/setup.sh` installs them
-(`libav*-dev` and `libclang-dev` on Debian and Ubuntu, `ffmpeg` on Homebrew).
-Without them the first `cargo build` fails in `ffmpeg-sys-next` with
-`libavutil.pc not found`.
+The gate **refuses to run** against a binary built without the feature rather than passing
+vacuously:
 
-The default build can use FFmpeg installed on the host for video thumbnails and
-thumbstrips. Install the native codec bundle only when developing code that
-links the optional FFmpeg, libheif, or Pdfium libraries:
-
-```bash
-cargo run -p xtask -- setup --native-deps
+```
+FAIL: REFUSING: sd-cli was built without the swarm feature (no `archive` command).
 ```
 
-Run the checks before submitting a change:
+That refusal exists because a gate that skips is worse than no gate.
 
-```bash
-just test
-just check
-```
+## Design notes worth knowing before you rely on it
 
-See the [documentation](https://docs.spacedrive.com) for deployment, source,
-extension, and architecture guides.
+**A holder is an Iroh node id, not a device uuid.** The node id is what signed the connection
+the bytes arrived on, so it is the one identity a holder cannot forge. A device uuid only exists
+once devices are paired, and a swarm that refused to count an unpaired holder would report every
+chunk as held by nobody — measured: with the uuid column, a successful fetch from an unpaired
+peer recorded nothing at all.
 
-## Project history
+**Coverage's denominator comes from the pack, never from the evidence table.** `holders_for`
+returns only chunks somebody is believed to hold, so using its length as a denominator reports
+`coverage_bp == COMPLETE` for a pack that is 90 % gone. Measured, before it was fixed: a pack of
+ten chunks with one holder read 100 %. A metric that reads 100 % while the pack is dying is
+worse than no metric, because an operator acts on it.
 
-Spacedrive began in 2021 as one interface over files scattered across devices
-and cloud accounts. The first public version proved the demand and exposed the
-cost of carrying two file models, fragile transfers, and too much product in
-the default build.
+**Evidence is `observed` or `announced`, and only `observed` counts.** Observed means this node
+received bytes that hashed correctly from that peer. Announced means the peer said so.
 
-V2 rebuilds the project around sources, portable stores, durable jobs, and one
-typed operation surface. Read the [project history](docs/overview/history.mdx)
-for the full account.
+**Known limitation — evidence goes stale.** A holder that serves a chunk and then deletes it
+keeps its `observed` row indefinitely, so coverage overstates preservation. This is staleness,
+not forgery: the row was true when written. The fix is re-verification (`archive.coverage
+--reverify` plus separate `verified_chunks` / `claimed_chunks` in the default output), designed
+but not implemented. Until then, treat a coverage number covering a remote holder as a claim with
+a timestamp attached, not a guarantee.
 
-## Contributing
+## Licensing
 
-- Read the [Contributing Guide](CONTRIBUTING.md).
-- Join the [Discord community](https://discord.gg/gTaF2Z44f5).
-- Build a source adapter with the
-  [Archive and Adapters guide](docs/archive/README.md).
-- Contribute to the shared interface system in
-  [SpaceUI](https://github.com/spacedriveapp/spaceui).
-
-## License
-
-[Apache-2.0](LICENSE).
-
-Releases before 2026-03-24 were published under AGPL-3.0 and remain available
-under that license.
+Apache-2.0, matching Spacedrive. The plugin is original work; Spacedrive itself is not
+redistributed here — only a patch against it, applied to a checkout you obtained yourself under
+its own licence.

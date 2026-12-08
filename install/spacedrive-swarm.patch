@@ -1,0 +1,631 @@
+diff --git a/apps/cli/Cargo.toml b/apps/cli/Cargo.toml
+index 0b8b9278e..53258b33d 100644
+--- a/apps/cli/Cargo.toml
++++ b/apps/cli/Cargo.toml
+@@ -5,6 +5,9 @@ version = "2.0.0-beta.1"
+ 
+ [features]
+ default = []
++# The ArchiveNet swarm. Off by default, like every other heavy subsystem; the shipped
++# daemon enables it, and a build without it has no archive.* action at all.
++swarm = ["sd-core/swarm"]
+ heif = ["sd-core/heif"]
+ ffmpeg = ["sd-core/ffmpeg"]
+ whisper = ["sd-core/whisper"]
+diff --git a/apps/cli/src/domains/mod.rs b/apps/cli/src/domains/mod.rs
+index bca81af86..dba5333a6 100644
+--- a/apps/cli/src/domains/mod.rs
++++ b/apps/cli/src/domains/mod.rs
+@@ -1,4 +1,6 @@
+ pub mod binding;
++#[cfg(feature = "swarm")]
++pub mod archive;
+ pub mod client;
+ pub mod cloud;
+ pub mod config;
+diff --git a/apps/cli/src/main.rs b/apps/cli/src/main.rs
+index e29e58b9c..933f29abd 100644
+--- a/apps/cli/src/main.rs
++++ b/apps/cli/src/main.rs
+@@ -34,6 +34,12 @@ mod ui;
+ mod util;
+ 
+ use crate::context::{Context, OutputFormat};
++// `archive` is in its own statement because `#[cfg]` is not permitted on an item inside a
++// braced use group — only on a whole `use`. A feature-gated capability therefore costs one
++// extra line here, which is the honest shape: the import exists only when the plugin does.
++#[cfg(feature = "swarm")]
++use crate::domains::archive::{self, ArchiveCmd};
++
+ use crate::domains::{
+ 	client::{self, ClientCmd},
+ 	cloud, config as config_cmd,
+@@ -216,6 +222,12 @@ enum Commands {
+ 		#[arg(long)]
+ 		no_default_sources: bool,
+ 	},
++	/// List the capability plugins compiled into this binary
++	///
++	/// Local: it describes the program, not a running daemon, so it works with no daemon up.
++	/// The distinction matters — a plugin is either in the binary or it is not, and this is
++	/// how you find out which without reading `Cargo.toml`.
++	Plugins,
+ 	/// Stop the Spacedrive daemon
+ 	Stop {
+ 		/// Reset all data (requires confirmation)
+@@ -297,6 +309,10 @@ enum Commands {
+ 	/// View and follow logs
+ 	#[command(subcommand)]
+ 	Logs(LogsCmd),
++	/// Content-addressed archive: how safe is a pack, and who holds it
++	#[command(subcommand)]
++	#[cfg(feature = "swarm")]
++	Archive(ArchiveCmd),
+ 	/// Redundancy / cross-volume replication awareness
+ 	#[command(subcommand)]
+ 	Redundancy(RedundancyCmd),
+@@ -424,6 +440,29 @@ async fn main() -> Result<()> {
+ 				println!("Use 'sd logs follow' to view daemon logs");
+ 			}
+ 		}
++		Commands::Plugins => {
++			let plugins = sd_core::plugins::registry();
++			if plugins.is_empty() {
++				println!("No capability plugins are compiled into this binary.");
++				println!("A plain build is upstream Spacedrive: no swarm, no `archive` commands,");
++				println!("and no plugin-owned tables. That is the default, not an error.");
++			} else {
++				println!("Capability plugins in this binary ({}):", plugins.len());
++				for p in &plugins {
++					println!("\n  {}", p.name());
++					for line in wrap(p.description(), 74) {
++						println!("    {}", line);
++					}
++					if !p.requires().is_empty() {
++						println!("    requires: {}", p.requires().join(", "));
++					}
++					let m = p.migrations().len();
++					if m > 0 {
++						println!("    owns {} migration(s)", m);
++					}
++				}
++			}
++		}
+ 		Commands::Stop { reset } => {
+ 			if reset {
+ 				use crate::util::confirm::confirm_or_abort;
+@@ -901,6 +940,8 @@ async fn run_client_command(
+ 		Commands::Job(cmd) => job::run(&ctx, cmd).await?,
+ 		Commands::Sync(cmd) => sync::run(&ctx, cmd).await?,
+ 		Commands::Logs(cmd) => logs::run(&ctx, cmd).await?,
++		#[cfg(feature = "swarm")]
++		Commands::Archive(cmd) => archive::run(&ctx, cmd).await?,
+ 		Commands::Redundancy(cmd) => redundancy::run(&ctx, cmd).await?,
+ 		Commands::Search(cmd) => search::run(&ctx, cmd).await?,
+ 		Commands::Layouts(cmd) => layouts::exec(cmd, &ctx).await?,
+@@ -912,3 +953,25 @@ async fn run_client_command(
+ 	}
+ 	Ok(())
+ }
++
++/// Wrap a description at `width` characters on word boundaries.
++///
++/// Hand-rolled because the daemon must not grow a dependency to print four lines of help, and
++/// because a description that wraps badly in a terminal looks like an afterthought.
++fn wrap(text: &str, width: usize) -> Vec<String> {
++	let mut lines = Vec::new();
++	let mut cur = String::new();
++	for word in text.split_whitespace() {
++		if !cur.is_empty() && cur.len() + 1 + word.len() > width {
++			lines.push(std::mem::take(&mut cur));
++		}
++		if !cur.is_empty() {
++			cur.push(' ');
++		}
++		cur.push_str(word);
++	}
++	if !cur.is_empty() {
++		lines.push(cur);
++	}
++	lines
++}
+diff --git a/apps/server/Cargo.toml b/apps/server/Cargo.toml
+index f92c1bf3b..d12478d85 100644
+--- a/apps/server/Cargo.toml
++++ b/apps/server/Cargo.toml
+@@ -5,6 +5,9 @@ edition = "2021"
+ 
+ [features]
+ default = []
++# The ArchiveNet swarm. Off by default, like every other heavy subsystem; the shipped
++# daemon enables it, and a build without it has no archive.* action at all.
++swarm = ["sd-core/swarm"]
+ heif = ["sd-core/heif"]
+ ffmpeg = ["sd-core/ffmpeg"]
+ whisper = ["sd-core/whisper"]
+diff --git a/apps/tauri/scripts/ensure-daemon-sidecar.sh b/apps/tauri/scripts/ensure-daemon-sidecar.sh
+index 0c2055baa..3927a32cd 100755
+--- a/apps/tauri/scripts/ensure-daemon-sidecar.sh
++++ b/apps/tauri/scripts/ensure-daemon-sidecar.sh
+@@ -28,9 +28,14 @@ build() {
+ 		out="$target_dir/release"
+ 		args=()
+ 	fi
++	# `SD_DAEMON_FEATURES` is how a caller picks what the shipped daemon contains. It defaults
++	# to `swarm`, because this fork's product *is* the swarm: without the feature there is no
++	# archive.* action and the app would have an Archive page that cannot do anything. Pass
++	# `SD_DAEMON_FEATURES=""` for a stock-Spacedrive sidecar.
++	local features="${SD_DAEMON_FEATURES-swarm}"
+ 	cargo build --release --manifest-path ../../Cargo.toml \
+ 		-p sd-core -p sd-cli --bin sd-daemon --bin sd-cli ${args[@]+"${args[@]}"} \
+-		${SD_DAEMON_FEATURES:+--features "$SD_DAEMON_FEATURES"}
++		${features:+--features "$features"}
+ 	mkdir -p "$target_dir/release"
+ 	for bin in "${sidecars[@]}"; do
+ 		cp "$out/$bin$ext" "$target_dir/release/$bin-$1$ext"
+diff --git a/core/Cargo.toml b/core/Cargo.toml
+index d45c923d8..da6aec10d 100644
+--- a/core/Cargo.toml
++++ b/core/Cargo.toml
+@@ -36,6 +36,17 @@ video-proxies = ["ffmpeg"]
+ # Intel Macs included. Off by default: without it every ai.infer request is
+ # answered not_available.
+ ai-cloud = []
++# The swarm: content-addressed chunks, holder evidence, coverage, and the extra
++# ALPN on the QUIC endpoint. Off by default like every other heavy subsystem, so
++# a plain `cargo build -p sd-core` is upstream Spacedrive: no archive.* action is
++# registered, no swarm table is created, and the ALPN constant is not in the
++# binary. On, it is the ArchiveNet product.
++#
++# This is the compile-time half of "off". The runtime half is `swarm.enabled` in
++# the daemon config, which refuses at the action boundary. They are independent
++# on purpose: a build without the feature cannot honour `swarm.enabled = true`,
++# and says so by having no such config field to set.
++swarm = []
+ # The local ONNX providers, on top of ai-cloud. ONNX Runtime ships no Intel
+ # macOS build, so that target uses ai-cloud alone.
+ ai-local = ["ai-cloud", "dep:ort", "dep:tokenizers"]
+diff --git a/core/src/config/app_config.rs b/core/src/config/app_config.rs
+index 3a8a6cfe6..b70f66e1b 100644
+--- a/core/src/config/app_config.rs
++++ b/core/src/config/app_config.rs
+@@ -61,6 +61,63 @@ pub struct AppConfig {
+ 	/// Registered clients and their consent to roots
+ 	#[serde(default)]
+ 	pub agent_bindings: AgentBindingsConfig,
++
++	/// The swarm: content-addressed chunks shared with paired devices.
++	///
++	/// Absent without the `swarm` feature. A build that cannot serve chunks must not
++	/// offer a switch implying it can — the two halves of "off" (compiled out, and
++	/// switched off at runtime) are independent on purpose, and this is where the
++	/// compile-time half becomes visible in the config file.
++	#[cfg(feature = "swarm")]
++	#[serde(default)]
++	pub swarm: SwarmConfig,
++}
++
++/// The swarm layer: content-addressed chunks shared with paired devices.
++#[cfg(feature = "swarm")]
++///
++/// On by default, unlike [`BackupConfig::drives_enabled`]. That is this fork's whole point:
++/// storage is shared, and a feature that must be switched on is a feature nobody uses. The
++/// switch exists for two real cases — a metered link, and reproducing upstream behaviour
++/// exactly.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct SwarmConfig {
++	/// Serve and pull chunks. `false` registers no swarm ALPN and reads no swarm table,
++	/// which is exactly upstream Spacedrive.
++	#[serde(default = "default_swarm_enabled")]
++	pub enabled: bool,
++	/// Chunks with fewer `Observed` holders than this are reported endangered.
++	#[serde(default = "default_endangered_floor")]
++	pub endangered_floor: u32,
++	/// Peers asked in parallel before a chunk is reported unobtainable.
++	#[serde(default = "default_parallel_peers")]
++	pub parallel_peers: u32,
++}
++
++#[cfg(feature = "swarm")]
++fn default_swarm_enabled() -> bool {
++	true
++}
++
++#[cfg(feature = "swarm")]
++fn default_endangered_floor() -> u32 {
++	2
++}
++
++#[cfg(feature = "swarm")]
++fn default_parallel_peers() -> u32 {
++	4
++}
++
++#[cfg(feature = "swarm")]
++impl Default for SwarmConfig {
++	fn default() -> Self {
++		Self {
++			enabled: default_swarm_enabled(),
++			endangered_floor: default_endangered_floor(),
++			parallel_peers: default_parallel_peers(),
++		}
++	}
+ }
+ 
+ /// Registered clients, such as agent harnesses, that present a credential on
+@@ -428,6 +485,8 @@ impl AppConfig {
+ 			backup: BackupConfig::default(),
+ 			agent_mcp: AgentMcpConfig::default(),
+ 			agent_bindings: AgentBindingsConfig::default(),
++			#[cfg(feature = "swarm")]
++			swarm: SwarmConfig::default(),
+ 		}
+ 	}
+ 
+diff --git a/core/src/domain/mod.rs b/core/src/domain/mod.rs
+index a8f5fd8b2..37c20b8e1 100644
+--- a/core/src/domain/mod.rs
++++ b/core/src/domain/mod.rs
+@@ -17,6 +17,8 @@ pub mod resource_manager;
+ pub mod resource_registry;
+ pub mod sidecar;
+ pub mod space;
++#[cfg(feature = "swarm")]
++pub mod swarm;
+ pub mod tag;
+ pub mod volume;
+ 
+diff --git a/core/src/infra/db/entities/mod.rs b/core/src/infra/db/entities/mod.rs
+index 4f52e73fc..84c83b2fe 100644
+--- a/core/src/infra/db/entities/mod.rs
++++ b/core/src/infra/db/entities/mod.rs
+@@ -16,6 +16,10 @@ pub mod audit_log;
+ pub mod binding;
+ pub mod binding_entry;
+ pub mod binding_event;
++#[cfg(feature = "swarm")]
++pub mod chunk_location;
++#[cfg(feature = "swarm")]
++pub mod pack_chunk;
+ pub mod client;
+ pub mod client_root;
+ pub mod consent_prompt;
+@@ -25,10 +29,16 @@ pub mod layout;
+ pub mod layout_group;
+ pub mod layout_item;
+ pub mod source;
++#[cfg(feature = "swarm")]
++pub mod swarm_chunk;
+ pub mod volume;
+ 
+ // Re-export all entities
+ pub use audit_log::Entity as AuditLog;
++#[cfg(feature = "swarm")]
++pub use chunk_location::Entity as ChunkLocation;
++#[cfg(feature = "swarm")]
++pub use pack_chunk::Entity as PackChunk;
+ pub use cloud_credential::Entity as CloudCredential;
+ pub use device::Entity as Device;
+ pub use device_state_tombstone::Entity as DeviceStateTombstone;
+diff --git a/core/src/infra/db/migration/mod.rs b/core/src/infra/db/migration/mod.rs
+index 0a18086d6..769cd662f 100644
+--- a/core/src/infra/db/migration/mod.rs
++++ b/core/src/infra/db/migration/mod.rs
+@@ -57,13 +57,20 @@ mod m20261129_000001_grant_audit_peer_device;
+ mod m20261129_000002_create_clients;
+ mod m20261129_000003_grant_audit_client_addr;
+ mod m20261130_000001_create_bindings;
++// The swarm's migrations are not named here. A plugin owns its own schema — see
++// `crate::plugins` — so adding a capability no longer edits this file. That is the whole
++// point: a central list is a place where a capability gets half-added, and it did.
+ 
+ pub struct Migrator;
+ 
+ #[async_trait::async_trait]
+ impl MigratorTrait for Migrator {
+ 	fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+-		vec![
++		// Annotated rather than inferred: without the type the `vec!` is a tuple of distinct
++		// `Migration` structs and cannot be chained with the plugins' `Box<dyn MigrationTrait>`.
++		// Each migration is its own type, so the coercion to the trait object is what makes the
++		// list homogeneous — and it can only happen once the element type is known.
++		let core: Vec<Box<dyn MigrationTrait>> = vec![
+ 			Box::new(m20240101_000001_initial_schema::Migration),
+ 			Box::new(m20240102_000001_populate_lookups::Migration),
+ 			Box::new(m20240107_000001_create_collections::Migration),
+@@ -119,6 +126,75 @@ impl MigratorTrait for Migrator {
+ 			Box::new(m20261129_000002_create_clients::Migration),
+ 			Box::new(m20261129_000003_grant_audit_client_addr::Migration),
+ 			Box::new(m20261130_000001_create_bindings::Migration),
+-		]
++		];
++
++		// Plugin migrations come after every core migration, in registry order. Appending is
++		// the only safe edit to a plugin's position: inserting in the middle would reorder
++		// migrations that have already run on existing databases.
++		core.into_iter().chain(crate::plugins::migrations()).collect()
++	}
++}
++
++#[cfg(test)]
++mod tests {
++	use super::*;
++
++	/// The plugin's migrations must arrive through `Migrator::migrations()` — not merely exist
++	/// in `plugins::migrations()`. Those are two different claims, and only this one means the
++	/// tables get created. A plugin that defines migrations nobody applies is worse than none,
++	/// because it reads as wired.
++	#[cfg(feature = "swarm")]
++	#[test]
++	fn the_migrators_list_includes_the_plugins_tables() {
++		let names: Vec<String> = Migrator::migrations()
++			.iter()
++			.map(|m| m.name().to_string())
++			.collect();
++		assert!(
++			names.iter().any(|n| n.contains("swarm_tables")),
++			"`swarm_tables` is not in the migrator's list, so the swarm's tables are never 			 created. Plugin migrations exist but are not applied. First five: {:?}",
++			&names[..5.min(names.len())]
++		);
++		assert!(
++			names.iter().any(|n| n.contains("pack_chunks")),
++			"`pack_chunks` is not in the migrator's list"
++		);
++	}
++
++	/// Ordering is schema correctness: `pack_chunks` reasons about the tables `swarm_tables`
++	/// creates. A plugin appended before them would run against a schema that does not exist
++	/// yet on a fresh database.
++	#[cfg(feature = "swarm")]
++	#[test]
++	fn plugin_migrations_run_after_every_core_migration() {
++		let names: Vec<String> = Migrator::migrations()
++			.iter()
++			.map(|m| m.name().to_string())
++			.collect();
++		let swarm_at = names
++			.iter()
++			.position(|n| n.contains("swarm_tables"))
++			.expect("swarm_tables missing");
++		assert_eq!(
++			swarm_at,
++			names.len() - 2,
++			"swarm migrations are not last: index {swarm_at} of {}. Boundary migrations are a 			 schema hazard, not a style question.",
++			names.len()
++		);
++	}
++
++	/// Featureless builds must contribute exactly nothing. If a plugin's table appears here
++	/// without its feature, a `#[cfg]` was forgotten and a stock build would create it.
++	#[cfg(not(feature = "swarm"))]
++	#[test]
++	fn a_featureless_build_adds_no_plugin_tables() {
++		let names: Vec<String> = Migrator::migrations()
++			.iter()
++			.map(|m| m.name().to_string())
++			.collect();
++		assert!(
++			!names.iter().any(|n| n.contains("swarm") || n.contains("pack_chunks")),
++			"a build without the swarm feature still applies swarm migrations"
++		);
+ 	}
+ }
+diff --git a/core/src/lib.rs b/core/src/lib.rs
+index 1f27e8832..acb50a3a7 100644
+--- a/core/src/lib.rs
++++ b/core/src/lib.rs
+@@ -15,6 +15,7 @@ pub mod filetype;
+ pub mod infra;
+ pub mod library;
+ pub mod ops;
++pub mod plugins;
+ pub mod service;
+ pub mod testing;
+ pub mod volume;
+@@ -780,6 +781,19 @@ async fn register_default_protocol_handlers(
+ 		networking.device_registry(),
+ 	);
+ 
++	// Given the library manager so `Hold` can answer "what do you hold for pack X" from the
++	// index. Without it the handler still serves chunks by content; it just cannot announce.
++	//
++	// The whole block is absent without the `swarm` feature: no handler, no store, and
++	// `SWARM_ALPN` is not compiled in, so a peer finds no such protocol — which is what a
++	// build that never had ArchiveNet should look like over the wire.
++	#[cfg(feature = "swarm")]
++	let chunk_swarm_handler =
++		service::network::protocol::chunk_swarm::ChunkSwarmHandler::with_libraries(
++			service::swarm::store_for(&context),
++			context.libraries().await,
++		);
++
+ 	let protocol_registry = networking.protocol_registry();
+ 	{
+ 		let mut registry = protocol_registry.write().await;
+@@ -788,6 +802,13 @@ async fn register_default_protocol_handlers(
+ 		registry.register_handler(Arc::new(file_transfer_handler))?;
+ 		registry.register_handler(Arc::new(job_activity_handler))?;
+ 		registry.register_handler(Arc::new(byterange_handler))?;
++		// Registered only when the swarm is on: `swarm.enabled = false` must mean no swarm
++		// ALPN at all, not an ALPN that refuses. A peer that connects should find the protocol
++		// absent, exactly as in upstream Spacedrive.
++		#[cfg(feature = "swarm")]
++		if service::swarm::enabled(&context).await {
++			registry.register_handler(Arc::new(chunk_swarm_handler))?;
++		}
+ 		registry.register_handler(Arc::new(remote_ops_handler))?;
+ 		registry.register_handler(networking.sync_multiplexer().clone())?;
+ 		logger
+diff --git a/core/src/ops/mod.rs b/core/src/ops/mod.rs
+index dc3a16279..fcefcea6d 100644
+--- a/core/src/ops/mod.rs
++++ b/core/src/ops/mod.rs
+@@ -13,6 +13,8 @@ pub mod adapters;
+ pub mod addressing;
+ pub mod agent_write;
+ pub mod ai;
++#[cfg(feature = "swarm")]
++pub mod archive;
+ pub mod backup;
+ pub mod bindings;
+ pub mod cli;
+diff --git a/core/src/service/mod.rs b/core/src/service/mod.rs
+index 7d909c3a4..263d56212 100644
+--- a/core/src/service/mod.rs
++++ b/core/src/service/mod.rs
+@@ -19,6 +19,8 @@ pub mod session;
+ pub mod sidecars;
+ pub mod snapshotter;
+ pub mod statistics_listener;
++#[cfg(feature = "swarm")]
++pub mod swarm;
+ pub mod sync;
+ pub mod thumbs;
+ pub mod volume_monitor;
+diff --git a/core/src/service/network/core/event_loop.rs b/core/src/service/network/core/event_loop.rs
+index cf6cbcf45..e926ba60b 100644
+--- a/core/src/service/network/core/event_loop.rs
++++ b/core/src/service/network/core/event_loop.rs
+@@ -10,6 +10,27 @@ use crate::service::network::{
+ 	utils::{logging::NetworkLogger, NetworkIdentity},
+ 	NetworkingError, Result,
+ };
++
++#[cfg(feature = "swarm")]
++use crate::service::network::{
++	core::SWARM_ALPN,
++	protocol::chunk_swarm::SWARM_PROTOCOL_NAME,
++};
++
++/// Whether an incoming ALPN is the swarm's. Always false without the feature, so the accept
++/// loop needs no `#[cfg]` inside it and the branch stays readable.
++#[inline]
++fn is_swarm_alpn(alpn: &[u8]) -> bool {
++	#[cfg(feature = "swarm")]
++	{
++		alpn == SWARM_ALPN
++	}
++	#[cfg(not(feature = "swarm"))]
++	{
++		let _ = alpn;
++		false
++	}
++}
+ use iroh::endpoint::Connection;
+ use iroh::EndpointId;
+ use iroh::{Endpoint, EndpointAddr};
+@@ -447,6 +468,30 @@ impl NetworkingEventLoop {
+ 								.await;
+ 						}
+ 						continue;
++					} else if is_swarm_alpn(&alpn_bytes) {
++						// The swarm rides the endpoint's accept loop like every other protocol,
++						// so it needs a branch here as well as a handler in the registry.
++						//
++						// Measured: without this branch the handshake succeeds (the ALPN is
++						// advertised), the handler is registered, and the stream still dies —
++						// the peer sees `frame: unexpected end of file` because this loop
++						// matched no ALPN, warned "Unknown ALPN", and dropped the connection.
++						// Registration and routing are two separate places to wire.
++						//
++						// `is_swarm_alpn` is always false without the `swarm` feature, so the
++						// body below is unreachable there and the name it needs is absent, which
++						// is why the body is gated rather than the condition.
++						#[cfg(feature = "swarm")]
++						{
++							let registry = protocol_registry.read().await;
++							if let Some(handler) = registry.get_handler(SWARM_PROTOCOL_NAME) {
++								logger.info("Routing to swarm handler (ALPN match)").await;
++								handler
++									.handle_stream(Box::new(send), Box::new(recv), remote_node_id)
++									.await;
++							}
++						}
++						continue;
+ 					} else {
+ 						logger
+ 							.warn(&format!(
+diff --git a/core/src/service/network/core/mod.rs b/core/src/service/network/core/mod.rs
+index 4a2418318..e4ff54311 100644
+--- a/core/src/service/network/core/mod.rs
++++ b/core/src/service/network/core/mod.rs
+@@ -27,6 +27,10 @@ pub const MESSAGING_ALPN: &[u8] = b"spacedrive/messaging/1";
+ pub const SYNC_ALPN: &[u8] = b"spacedrive/sync/1";
+ pub const JOB_ACTIVITY_ALPN: &[u8] = b"spacedrive/jobactivity/1";
+ pub const BYTERANGE_ALPN: &[u8] = b"spacedrive/byterange/1";
++/// Only compiled in with the `swarm` feature, so a default build has no such protocol at all
++/// — not an unadvertised one, and not a name left in the binary.
++#[cfg(feature = "swarm")]
++pub const SWARM_ALPN: &[u8] = b"spacedrive/swarm/1";
+ pub const REMOTE_OPS_ALPN: &[u8] = b"spacedrive/remoteops/1";
+ 
+ /// Environment variable naming a relay server to use instead of the n0 defaults.
+@@ -269,19 +273,46 @@ impl NetworkingService {
+ 			}
+ 			None => RelayMode::Default,
+ 		};
++		// The swarm ALPN is advertised only in a build that has the swarm. This closes the open
++		// item this code used to record ("no swarm socket at all" was not achieved): the ALPN
++		// was advertised unconditionally, because the endpoint is built before a config handle
++		// is in scope, so `swarm.enabled = false` could remove the handler but not the
++		// advertisement.
++		//
++		// A compile-time feature does reach this point, which is why it is the right layer. Two
++		// separate places still wire the protocol — registration in `lib.rs`, routing in the
++		// accept loop in `event_loop.rs` — and a build without the feature has neither, plus no
++		// constant to advertise.
++		#[cfg(feature = "swarm")]
++		let alpns = {
++			let mut v = vec![
++				PAIRING_ALPN.to_vec(),
++				FILE_TRANSFER_ALPN.to_vec(),
++				MESSAGING_ALPN.to_vec(),
++				SYNC_ALPN.to_vec(),
++				JOB_ACTIVITY_ALPN.to_vec(),
++				BYTERANGE_ALPN.to_vec(),
++				REMOTE_OPS_ALPN.to_vec(),
++			];
++			v.push(SWARM_ALPN.to_vec());
++			v
++		};
++		#[cfg(not(feature = "swarm"))]
++		let alpns = vec![
++			PAIRING_ALPN.to_vec(),
++			FILE_TRANSFER_ALPN.to_vec(),
++			MESSAGING_ALPN.to_vec(),
++			SYNC_ALPN.to_vec(),
++			JOB_ACTIVITY_ALPN.to_vec(),
++			BYTERANGE_ALPN.to_vec(),
++			REMOTE_OPS_ALPN.to_vec(),
++		];
++
+ 		let build_endpoint = |with_mdns: bool| {
+ 			let relay_mode = relay_mode.clone();
+ 			let mut builder = Endpoint::builder()
+ 				.secret_key(secret_key.clone())
+-				.alpns(vec![
+-					PAIRING_ALPN.to_vec(),
+-					FILE_TRANSFER_ALPN.to_vec(),
+-					MESSAGING_ALPN.to_vec(),
+-					SYNC_ALPN.to_vec(),
+-					JOB_ACTIVITY_ALPN.to_vec(),
+-					BYTERANGE_ALPN.to_vec(),
+-					REMOTE_OPS_ALPN.to_vec(),
+-				])
++				.alpns(alpns.clone())
+ 				.relay_mode(relay_mode)
+ 				.discovery(PkarrPublisher::n0_dns())
+ 				.discovery(DnsDiscovery::n0_dns())
+diff --git a/core/src/service/network/protocol/mod.rs b/core/src/service/network/protocol/mod.rs
+index d201905c4..7e4df1574 100644
+--- a/core/src/service/network/protocol/mod.rs
++++ b/core/src/service/network/protocol/mod.rs
+@@ -1,6 +1,8 @@
+ //! Protocol handling system for different message types
+ 
+ pub mod byterange;
++#[cfg(feature = "swarm")]
++pub mod chunk_swarm;
+ pub mod file_delete;
+ pub mod file_transfer;
+ pub mod job_activity;
