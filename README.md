@@ -66,14 +66,27 @@ cp    ../spacedrive-swarm/core/src/infra/db/entities/{chunk_location,pack_chunk,
 cp    ../spacedrive-swarm/scripts/swarm-two-daemon-check.sh scripts/
 ```
 
-The patch is verified to apply against a pristine `upstream/main` checkout (`git apply --check`
-exits 0 as of `7638d9e3c`). It adds the `swarm` feature, the ALPN, the action registration, the
-CLI subcommand, and the entity/migration wiring; it does not touch any of the plugin's own files,
-so the two can be updated independently.
+The last line is the one that needs care. A checkout **without** a capability registry has no
+`core/src/plugins/mod.rs`, so copy the one from this repository — it declares the module tree and
+registers the swarm. A checkout that **has** one already does not need the copy: add
+`v.push(&swarm::SWARM);` to its `registry()` and leave its `Plugin` trait alone. Replacing a
+registry other plugins use would silently unregister them.
 
-`core/src/plugins/mod.rs` is shared with Spacedrive's own capability registry — if the version
-you are patching has one, keep its `Plugin` trait and add the swarm as a second implementor
-instead of replacing the file.
+**Verified**, on a pristine `upstream/main` at `7638d9e3c`:
+
+```
+$ git apply --check install/spacedrive-swarm.patch   # exits 0
+$ # ...copy the files as above...
+$ cargo build -p sd-core --lib --features swarm      # exit 0
+$ cargo build -p sd-core --lib                       # exit 0
+```
+
+The patch is 17 files, +351/−12: the `swarm` feature, the ALPN, the action registration, the CLI
+subcommand, the entity and migration wiring, and the config field. It does not touch any of the
+plugin's own files, so the two halves can be updated independently — which is also how the one
+bug this had was found: `AppConfig` gained a `swarm` field and the test helper's literal was not
+in the patch, so an installed checkout failed with `E0063: missing field swarm` until
+`core/src/testing/integration_utils.rs` was added to it.
 
 ## Build
 
