@@ -83,8 +83,14 @@ PIDS+=($!)
 
 # Wait for each daemon to report its socket, then probe that socket's HTTP (the server exposes
 # its port too). What matters for the gate is that both daemons are up and distinct.
+#
+# 300 s, not 60 s. A cold daemon runs a speed test on every system volume before it binds, and
+# on this host that includes a network-mounted volume — measured on 2026-12-08 at >30 s with two
+# volumes, one of which errors out. The daemon's own readiness bound is 120 s (apps/server); this
+# wait has to be longer than that, or the gate reports "never started listening" for a daemon
+# that was still initialising.
 wait_for_log() {
-	local log="$1" pattern="$2" tries=120
+	local log="$1" pattern="$2" tries=600
 	for _ in $(seq 1 "$tries"); do
 		grep -q "$pattern" "$log" 2>/dev/null && return 0
 		sleep 0.5
@@ -401,8 +407,32 @@ cfg = json.load(open(path))
 cfg.setdefault("swarm", {})["enabled"] = False
 json.dump(cfg, open(path, "w"), indent=2)
 PYEOF
-kill "${PIDS[1]}" 2>/dev/null || true
-sleep 2
+
+# Stop B and wait until it is actually gone before starting its replacement. SIGTERM asks for a
+# graceful shutdown with a 5 s timeout, and the restart races it: the new daemon cannot bind the
+# RPC socket while the old one still holds it, so it reports "connection not available" after
+# the full readiness bound and the check fails for a reason that has nothing to do with the
+# switch being tested. Measured 2026-12-08: the same script passed A7 on one run and failed on
+# the next with no code change. Escalation, then a wait on the process, is what makes the
+# restart deterministic.
+stop_daemon() {
+	local pid="$1" i=0
+	kill "$pid" 2>/dev/null || return 0
+	while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 80 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	if kill -0 "$pid" 2>/dev/null; then
+		kill -9 "$pid" 2>/dev/null || true
+		i=0
+		while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do
+			sleep 0.1
+			i=$((i + 1))
+		done
+	fi
+}
+
+stop_daemon "${PIDS[1]}"
 "$SD_SERVER" --instance swarmcheckb --port 18082 --p2p >"$WORK/b-off.log" 2>&1 &
 PIDS+=($!)
 wait_for_log "$WORK/b-off.log" "Spacedrive Server listening" \
