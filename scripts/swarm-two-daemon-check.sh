@@ -456,7 +456,14 @@ wait_for_node_id swarmcheckb >/dev/null || fail "B stopped answering network sta
 if "$SD_CLI" --instance swarmcheckb archive fetch "$CID" "$A_ID" --manifest "$PACK" 2>"$WORK/a7.err"; then
 	fail "archive fetch succeeded with swarm.enabled = false"
 fi
-grep -qi "swarm is off" "$WORK/a7.err" \
+grep -qi "swarm.*switched off" "$WORK/a7.err" \
 	|| { cat "$WORK/a7.err"; fail "A7 refused, but not with the named switch"; }
+# The message must name BOTH switches now that there are two ways to be off: the runtime key
+# and the compile-time feature. A refusal that names only one sends half the readers to the
+# wrong place.
+grep -qi "swarm.enabled" "$WORK/a7.err" \
+	|| { cat "$WORK/a7.err"; fail "A7 refusal does not name swarm.enabled"; }
+grep -qi "Cargo feature" "$WORK/a7.err" \
+	|| { cat "$WORK/a7.err"; fail "A7 refusal does not mention the compile-time half"; }
 echo "refusal: $(tail -1 "$WORK/a7.err")"
 say "A7 PASS: with the swarm off the action refuses by name"

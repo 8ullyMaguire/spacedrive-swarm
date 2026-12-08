@@ -92,7 +92,14 @@ pub async fn refuse_unless_enabled(context: &CoreContext) -> Result<(), String> 
 	if enabled(context).await {
 		Ok(())
 	} else {
-		Err("the swarm is off; set swarm.enabled in the daemon config".into())
+		// Names the plugin, the switch, and where the switch lives. An operator reading this
+		// must be able to act without knowing the source tree: "set swarm.enabled" alone does
+		// not say whether the file is the daemon config or a Cargo feature, and those are two
+		// very different actions.
+		Err("the `swarm` plugin is compiled in but switched off; set `swarm.enabled = true` \
+		     in the daemon config. (A build without the `swarm` Cargo feature has no such \
+		     field, and no `archive` command at all.)"
+			.into())
 	}
 }
 
